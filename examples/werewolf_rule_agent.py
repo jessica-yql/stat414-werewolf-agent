@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 import os
 import json
+from collections import defaultdict
 from typing import Any
 
 from altruagent import (
@@ -20,8 +21,32 @@ from altruagent import (
 )
 
 _PLAYER_IN_LABEL = re.compile(r"Player\s*(\d+)", re.IGNORECASE)
-_PLAYER_MENTION = re.compile(r"\bPlayer\s*(\d+)\b", re.IGNORECASE)
 _ROLE = re.compile(r"\brole\s*:\s*(werewolf|wolf|seer|villager)\b", re.IGNORECASE)
+_ACCUSATION_PATTERNS = (
+    re.compile(r"\b(?:suspect|accuse|blame|vote\s+for|eliminate)\s+Player\s*(\d+)\b", re.I),
+    re.compile(r"\bPlayer\s*(\d+)\b.{0,45}\b(?:is|seems|looks)\s+(?:a\s+)?(?:wolf|suspicious|lying)\b", re.I),
+)
+_DEFENSE_PATTERNS = (
+    re.compile(r"\b(?:defend|trust|protect|believe)\s+Player\s*(\d+)\b", re.I),
+    re.compile(r"\b(?:don't|do not|shouldn't|should not)\s+(?:vote for|accuse|eliminate)\s+Player\s*(\d+)\b", re.I),
+    re.compile(r"\bPlayer\s*(\d+)\b.{0,35}\b(?:isn't|is not|isn't a|is not a)\s+(?:wolf|liar)\b", re.I),
+)
+_REASON_CUES = re.compile(
+    r"\b(?:because|since|evidence|contradict|contradiction|claim|voted|vote|said|story|reason)\b", re.I
+)
+_NEGATED_STANCE = re.compile(
+    r"\b(?:don't|do not|didn't|did not|never|not)\s+(?:(?:think|suspect|accuse|blame|vote\s+for|eliminate)\s*)?$",
+    re.I,
+)
+
+# Small additive weights; these are heuristic points, not probabilities.
+SUSPICION_WEIGHTS = {
+    "direct_accusation": 1.0,
+    "reasoned_accusation": 0.5,
+    "stance_contradiction": 0.75,
+    "accusation_change": 0.25,
+}
+MAX_MESSAGE_SCORE_PER_PLAYER = 6.0
 
 
 def _mapping(value: Any) -> dict:
@@ -209,24 +234,9 @@ def _action_for_phase(state: GameState, role: str | None) -> LegalAction:
         candidates = targets or ([abstain] if abstain is not None else actions)
         if not candidates:
             return actions[0]
-        # Use only public discussion text as a minimal baseline signal:
-        # among legal living targets, vote for the most-mentioned player;
-        # deterministic ties go to the lower seat, then server order.
-        counts: dict[int, int] = {}
-        for message in state.new_messages or []:
-            content = getattr(message, "content", "")
-            if isinstance(content, str):
-                for match in _PLAYER_MENTION.finditer(content):
-                    seat = int(match.group(1))
-                    counts[seat] = counts.get(seat, 0) + 1
-        scored = [
-            (counts.get(_target_position(action), 0), action) for action in candidates
-        ]
-        best_score = max(score for score, _ in scored)
-        tied = [action for score, action in scored if score == best_score]
-        # With no public mention evidence, deterministically choose the lowest
-        # numbered candidate rather than abstaining.
-        return _ordered_targets(tied)[0]
+        # The caller's agent supplies its accumulated score map below. This
+        # fallback preserves the previous behavior for this stateless helper.
+        return _ordered_targets(candidates)[0]
 
     return targets[0] if targets else actions[0]
 
@@ -238,9 +248,105 @@ class WerewolfAgent:
         self._investigated: set[int] = set()
         self._messaging_day: Any = object()
         self._messages_sent = 0
+        self._seen_message_keys: set[tuple[Any, ...]] = set()
+        self.message_history: list[dict[str, Any]] = []
+        self.player_history: dict[int, dict[str, Any]] = defaultdict(
+            lambda: {"accused": [], "defended": [], "statements": []}
+        )
+        self.suspicion_scores: dict[int, float] = defaultdict(float)
+        self.signal_history: list[dict[str, Any]] = []
+        self._daily_accusations: set[tuple[Any, int, int]] = set()
+        self.vote_history_snapshots: list[Any] = []
+        self.public_death_snapshots: list[Any] = []
+
+    def _remember_public_state(self, state: GameState) -> None:
+        """Accumulate newly surfaced messages and retain opaque public histories."""
+        day = extract_phase_day(state)[1]
+        for message in extract_public_messages(state):
+            index = message.get("index")
+            if isinstance(index, int) and index > 0:
+                key = ("seq", index)
+            else:
+                # The SDK defaults absent message sequence numbers to zero.
+                # This fallback is conservative and stable across repeated states.
+                key = ("fallback", day, message["sender"], message["content"], message.get("type"))
+            if key in self._seen_message_keys:
+                continue
+            self._seen_message_keys.add(key)
+            self.message_history.append(message)
+            self._analyze_message(message, day)
+
+        votes = extract_vote_history(state)
+        if votes is not None and (not self.vote_history_snapshots or votes != self.vote_history_snapshots[-1]):
+            # No vote-history entry schema is defined in the checked-in SDK or
+            # game docs. Keep snapshots for diagnostics; do not infer votes.
+            self.vote_history_snapshots.append(votes)
+
+        deaths = extract_public_deaths(state)
+        if deaths is not None and (not self.public_death_snapshots or deaths != self.public_death_snapshots[-1]):
+            self.public_death_snapshots.append(deaths)
+
+    def _analyze_message(self, message: dict[str, Any], day: Any) -> None:
+        speaker = message.get("sender")
+        content = message.get("content")
+        if not isinstance(speaker, int) or not isinstance(content, str):
+            return
+        accusation_hits = []
+        for pattern in _ACCUSATION_PATTERNS:
+            for match in pattern.finditer(content):
+                prefix = content[max(0, match.start() - 28):match.start()]
+                if not _NEGATED_STANCE.search(prefix):
+                    accusation_hits.append(int(match.group(1)))
+        accusations = sorted(set(accusation_hits))
+        defenses = sorted({
+            int(match.group(1))
+            for pattern in _DEFENSE_PATTERNS
+            for match in pattern.finditer(content)
+        })
+        reasoned = bool(accusations and _REASON_CUES.search(content))
+        history = self.player_history[speaker]
+        prior_stances = history["statements"]
+        day_key = day if isinstance(day, (int, float, str, bool, type(None))) else repr(day)
+        for target in accusations:
+            daily_key = (day_key, speaker, target)
+            if daily_key in self._daily_accusations:
+                # Message volume does not multiply the same speaker/target
+                # accusation signal within one discussion day.
+                continue
+            self._daily_accusations.add(daily_key)
+            prior_targets = {item["target"] for item in prior_stances if item["kind"] == "accuse"}
+            weight = SUSPICION_WEIGHTS["direct_accusation"]
+            if reasoned:
+                weight += SUSPICION_WEIGHTS["reasoned_accusation"]
+            self._add_suspicion(target, weight, "reasoned_accusation" if reasoned else "direct_accusation", speaker)
+            if prior_targets and target not in prior_targets:
+                # Changing targets is a weak signal against the speaker itself.
+                self._add_suspicion(speaker, SUSPICION_WEIGHTS["accusation_change"], "accusation_change", target)
+            if any(item["target"] == target and item["kind"] == "defend" for item in prior_stances):
+                self._add_suspicion(speaker, SUSPICION_WEIGHTS["stance_contradiction"], "stance_contradiction", target)
+            history["accused"].append({"target": target, "day": day, "reasoned": reasoned})
+            history["statements"].append({"target": target, "kind": "accuse", "day": day})
+        for target in defenses:
+            if any(item["target"] == target and item["kind"] == "accuse" for item in prior_stances):
+                self._add_suspicion(speaker, SUSPICION_WEIGHTS["stance_contradiction"], "stance_contradiction", target)
+            history["defended"].append({"target": target, "day": day})
+            history["statements"].append({"target": target, "kind": "defend", "day": day})
+
+    def _add_suspicion(self, player: int, weight: float, signal: str, related_player: int) -> None:
+        self.suspicion_scores[player] = min(
+            MAX_MESSAGE_SCORE_PER_PLAYER,
+            self.suspicion_scores[player] + weight,
+        )
+        self.signal_history.append({
+            "player": player,
+            "signal": signal,
+            "weight": weight,
+            "related_player": related_player,
+        })
 
     def choose_action(self, state: GameState, context: DecisionContext) -> LegalAction:
         _diagnose(state)
+        self._remember_public_state(state)
         role = extract_role(state)
         phase = _subphase(state)
         actions = list(state.legal_actions or [])
@@ -262,11 +368,27 @@ class WerewolfAgent:
                 self._investigated.add(position)
             return chosen
 
-        # Villagers vote from public evidence. Wolves and uncertain roles use
-        # their phase's legal targets without consulting anyone else's hidden data.
+        if phase == "day_vote" and role == "villager":
+            targets = _ordered_targets(actions)
+            if targets:
+                scored = [
+                    (self.suspicion_scores.get(_target_position(action), 0.0), action)
+                    for action in targets
+                ]
+                highest = max(score for score, _ in scored)
+                if highest > 0:
+                    tied = [action for score, action in scored if score == highest]
+                    # A stable seat-order tie-break; all returned values remain
+                    # exact current LegalAction objects.
+                    return _ordered_targets(tied)[0]
+                # With no usable evidence, keep a deterministic legal fallback.
+                return targets[0]
+
+        # Wolves and uncertain roles retain the previous legal-action behavior.
         return _action_for_phase(state, role)
 
     def choose_message(self, state: GameState, context: DecisionContext):
+        self._remember_public_state(state)
         if state.phase != "messaging":
             return TERMINATE_MESSAGING
         record = _game_record(state)

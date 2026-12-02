@@ -34,6 +34,14 @@ _DEFENSE_PATTERNS = (
 _REASON_CUES = re.compile(
     r"\b(?:because|since|evidence|contradict|contradiction|claim|voted|vote|said|story|reason)\b", re.I
 )
+_ORGANIZING_CUES = re.compile(
+    r"\b(?:let's vote|we should vote|everyone vote|vote together|I suggest we vote|"
+    r"we need to decide|let's decide|follow my lead)\b", re.I
+)
+_AGREEMENT_PATTERNS = (
+    re.compile(r"\b(?:I agree with|agree with)\s+Player\s*(\d+)\b", re.I),
+    re.compile(r"\bPlayer\s*(\d+)\b.{0,25}\b(?:is right|has a point)\b", re.I),
+)
 _NEGATED_STANCE = re.compile(
     r"\b(?:don't|do not|didn't|did not|never|not)\s+(?:(?:think|suspect|accuse|blame|vote\s+for|eliminate)\s*)?$",
     re.I,
@@ -47,6 +55,7 @@ SUSPICION_WEIGHTS = {
     "accusation_change": 0.25,
 }
 MAX_MESSAGE_SCORE_PER_PLAYER = 6.0
+MAX_THREAT_SCORE_PER_PLAYER = 5.0
 
 
 def _mapping(value: Any) -> dict:
@@ -110,13 +119,18 @@ def extract_public_messages(state: GameState) -> list[dict[str, Any]]:
     for message in state.new_messages or []:
         sender = getattr(message, "sender", None)
         content = getattr(message, "content", None)
+        recipients = list(getattr(message, "recipients", []) or [])
+        # The memory model is intentionally public-only. In particular, never
+        # let a private wolf-team message leak into public voting or messaging.
+        if recipients:
+            continue
         if not isinstance(sender, int) or not isinstance(content, str):
             continue
         result.append({
             "index": getattr(message, "index", None),
             "sender": sender,
             "sender_name": names.get(sender),
-            "recipients": list(getattr(message, "recipients", []) or []),
+            "recipients": recipients,
             "content": content,
             "type": getattr(message, "type", None),
         })
@@ -210,6 +224,33 @@ def _living_names(state: GameState) -> set[str] | None:
     return {item for item in alive if isinstance(item, str)}
 
 
+def _message_accusations(content: str) -> tuple[list[int], bool]:
+    hits = []
+    for pattern in _ACCUSATION_PATTERNS:
+        for match in pattern.finditer(content):
+            prefix = content[max(0, match.start() - 28):match.start()]
+            if not _NEGATED_STANCE.search(prefix):
+                hits.append(int(match.group(1)))
+    targets = sorted(set(hits))
+    return targets, bool(targets and _REASON_CUES.search(content))
+
+
+def _message_defenses(content: str) -> list[int]:
+    return sorted({
+        int(match.group(1))
+        for pattern in _DEFENSE_PATTERNS
+        for match in pattern.finditer(content)
+    })
+
+
+def _message_agreements(content: str) -> list[int]:
+    return sorted({
+        int(match.group(1))
+        for pattern in _AGREEMENT_PATTERNS
+        for match in pattern.finditer(content)
+    })
+
+
 def _action_for_phase(state: GameState, role: str | None) -> LegalAction:
     actions = list(state.legal_actions or [])
     if not actions:
@@ -254,10 +295,16 @@ class WerewolfAgent:
             lambda: {"accused": [], "defended": [], "statements": []}
         )
         self.suspicion_scores: dict[int, float] = defaultdict(float)
+        self.wolf_threat_scores: dict[int, float] = defaultdict(float)
+        self.discussion_accusers: dict[tuple[Any, int], set[int]] = defaultdict(set)
         self.signal_history: list[dict[str, Any]] = []
         self._daily_accusations: set[tuple[Any, int, int]] = set()
+        self._daily_threat_events: set[tuple[Any, int, str]] = set()
         self.vote_history_snapshots: list[Any] = []
         self.public_death_snapshots: list[Any] = []
+        self.wolf_vote_history: list[dict[str, Any]] = []
+        self.sent_message_history: list[dict[str, Any]] = []
+        self._wolf_voted_days: set[Any] = set()
 
     def _remember_public_state(self, state: GameState) -> None:
         """Accumulate newly surfaced messages and retain opaque public histories."""
@@ -291,23 +338,20 @@ class WerewolfAgent:
         content = message.get("content")
         if not isinstance(speaker, int) or not isinstance(content, str):
             return
-        accusation_hits = []
-        for pattern in _ACCUSATION_PATTERNS:
-            for match in pattern.finditer(content):
-                prefix = content[max(0, match.start() - 28):match.start()]
-                if not _NEGATED_STANCE.search(prefix):
-                    accusation_hits.append(int(match.group(1)))
-        accusations = sorted(set(accusation_hits))
-        defenses = sorted({
-            int(match.group(1))
-            for pattern in _DEFENSE_PATTERNS
-            for match in pattern.finditer(content)
-        })
-        reasoned = bool(accusations and _REASON_CUES.search(content))
+        accusations, reasoned = _message_accusations(content)
+        defenses = _message_defenses(content)
+        agreements = _message_agreements(content)
         history = self.player_history[speaker]
         prior_stances = history["statements"]
         day_key = day if isinstance(day, (int, float, str, bool, type(None))) else repr(day)
+        if reasoned:
+            self._add_threat(speaker, 1.5, "reasoned_accuser", day_key)
+        if _ORGANIZING_CUES.search(content):
+            self._add_threat(speaker, 1.0, "discussion_organizer", day_key)
+        for agreed_speaker in agreements:
+            self._add_threat(agreed_speaker, 0.5, "public_agreement", day_key)
         for target in accusations:
+            self.discussion_accusers[(day_key, target)].add(speaker)
             daily_key = (day_key, speaker, target)
             if daily_key in self._daily_accusations:
                 # Message volume does not multiply the same speaker/target
@@ -344,6 +388,58 @@ class WerewolfAgent:
             "related_player": related_player,
         })
 
+    def _add_threat(self, player: int, weight: float, signal: str, day: Any) -> None:
+        key = (day, player, signal)
+        if key in self._daily_threat_events:
+            return
+        self._daily_threat_events.add(key)
+        self.wolf_threat_scores[player] = min(
+            MAX_THREAT_SCORE_PER_PLAYER,
+            self.wolf_threat_scores[player] + weight,
+        )
+        self.signal_history.append({"player": player, "signal": signal, "weight": weight})
+
+    def _choose_wolf_night_target(self, actions: list[LegalAction]) -> LegalAction:
+        targets = _ordered_targets(actions)
+        if not targets:
+            return actions[0]
+        scored = [(self.wolf_threat_scores.get(_target_position(action), 0.0), action) for action in targets]
+        highest = max(score for score, _ in scored)
+        if highest > 0:
+            return _ordered_targets([action for score, action in scored if score == highest])[0]
+        # No public threat evidence: preserve deterministic legal fallback.
+        return targets[0]
+
+    def _choose_wolf_vote(self, state: GameState, actions: list[LegalAction]) -> LegalAction:
+        targets = _ordered_targets(actions)
+        if not targets:
+            return actions[0]
+        day = extract_phase_day(state)[1]
+        day_key = day if isinstance(day, (int, float, str, bool, type(None))) else repr(day)
+        counts = {
+            _target_position(action): len(self.discussion_accusers.get((day_key, _target_position(action)), set()))
+            for action in targets
+        }
+        highest = max(counts.values(), default=0)
+        if highest > 0:
+            candidates = [action for action in targets if counts.get(_target_position(action), 0) == highest]
+            # Avoid repeating the same personal vote on a tie when another
+            # equally supported legal target exists. The full table's vote
+            # history has no documented entry schema in this checkout.
+            previous = next(
+                (entry.get("target") for entry in reversed(self.wolf_vote_history)
+                 if entry.get("day") != day),
+                None,
+            )
+            alternate = [action for action in candidates if _target_position(action) != previous]
+            chosen = _ordered_targets(alternate or candidates)[0]
+        else:
+            chosen = targets[0]
+        if day_key not in self._wolf_voted_days:
+            self.wolf_vote_history.append({"day": day, "target": _target_position(chosen)})
+            self._wolf_voted_days.add(day_key)
+        return chosen
+
     def choose_action(self, state: GameState, context: DecisionContext) -> LegalAction:
         _diagnose(state)
         self._remember_public_state(state)
@@ -352,6 +448,12 @@ class WerewolfAgent:
         actions = list(state.legal_actions or [])
         if not actions:
             raise ValueError("Werewolf choose_action was called without legal actions")
+
+        if phase == "night_wolf" and role == "wolf":
+            return self._choose_wolf_night_target(actions)
+
+        if phase == "day_vote" and role == "wolf":
+            return self._choose_wolf_vote(state, actions)
 
         if phase == "night_seer" and role == "seer":
             # The SDK exposes results only as observation text, without a
@@ -416,8 +518,46 @@ class WerewolfAgent:
                 if isinstance(own_name, str) and own_name not in alive:
                     return TERMINATE_MESSAGING
         # Broadcast avoids inventing teammate identities or private claims.
+        role = extract_role(state)
+        if role == "wolf":
+            content = self._wolf_public_message(day)
+            self.sent_message_history.append({"day": day, "content": content})
+            self._messages_sent += 1
+            return SendMessage(content)
         self._messages_sent += 1
         return SendMessage("Please share concrete evidence before we vote.")
+
+    def _wolf_public_message(self, day: Any) -> str:
+        # Speak to a concrete public accusation when available. Never make a
+        # role claim or refer to private teammate/investigation information.
+        for message in reversed(self.message_history):
+            content = message.get("content")
+            if not isinstance(content, str):
+                continue
+            targets, _ = _message_accusations(content)
+            if targets:
+                text = (
+                    f"The concern about Player{targets[0]} needs a specific public reason "
+                    "before we settle on a vote."
+                )
+                if text not in {entry["content"] for entry in self.sent_message_history}:
+                    return text
+        for message in reversed(self.message_history):
+            speaker = message.get("sender")
+            if isinstance(speaker, int):
+                text = f"Player{speaker} raised a point; can we hear the evidence before voting?"
+                if text not in {entry["content"] for entry in self.sent_message_history}:
+                    return text
+        variants = (
+            "Let's compare concrete claims before choosing a vote.",
+            "A clear reason for each accusation would help us decide.",
+            "Let's focus on what was said and voted today.",
+        )
+        prior = {entry["content"] for entry in self.sent_message_history}
+        offset = day if isinstance(day, int) else len(self.sent_message_history)
+        return next((variants[(offset + index) % len(variants)]
+                     for index in range(len(variants))
+                     if variants[(offset + index) % len(variants)] not in prior), variants[0])
 
 
 def create_agent() -> WerewolfAgent:

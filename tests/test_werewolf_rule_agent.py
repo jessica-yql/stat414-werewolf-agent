@@ -162,8 +162,6 @@ def test_extracts_new_messages_and_resolves_sender_names_from_players():
     assert messages == [
         {"index": 12, "sender": 4, "sender_name": "Player4", "recipients": [],
          "content": "I investigated Player7: wolf.", "type": "chat"},
-        {"index": 13, "sender": 1, "sender_name": "Player1", "recipients": [2],
-         "content": "Check vote history.", "type": "chat"},
     ]
 
 
@@ -309,3 +307,144 @@ def test_malformed_vote_history_is_ignored_and_legal_fallback_is_used():
     _assert_legal(decision, state)
     assert decision.action_id == "3"
     assert agent.vote_history_snapshots == []
+
+
+def test_wolf_night_prefers_a_high_threat_legal_target():
+    state = _state(
+        _action(8, "Kill Player8"), _action(4, "Kill Player4"),
+        role="wolf", subphase="night_wolf",
+        messages=[{"seq": 71, "sender": 1,
+                   "content": "I suspect Player3 because their vote contradicts the claim."}],
+    )
+    # Player1 is the reasoned accuser and is a valid night target.
+    state.legal_actions = [
+        type(state.legal_actions[0])(action_id="8", label="Kill Player8", input={}),
+        type(state.legal_actions[0])(action_id="1", label="Kill Player1", input={}),
+    ]
+    decision = create_agent().choose_action(state, CONTEXT)
+    _assert_legal(decision, state)
+    assert decision.action_id == "1"
+
+
+@pytest.mark.parametrize("player_count", [7, 12])
+def test_wolf_night_is_legal_at_multiple_table_sizes(player_count):
+    state = _state(
+        _action(player_count - 1, f"Kill Player{player_count - 1}"),
+        _action(1, "Kill Player1"),
+        role="wolf", subphase="night_wolf", player_count=player_count,
+    )
+    decision = create_agent().choose_action(state, CONTEXT)
+    _assert_legal(decision, state)
+
+
+def test_wolf_night_ignores_mentions_without_threat_signals_and_falls_back():
+    state = _state(
+        _action(8, "Kill Player8"), _action(4, "Kill Player4"),
+        role="wolf", subphase="night_wolf",
+        messages=[{"seq": 72, "sender": 1, "content": "Player8 spoke after Player4."}],
+    )
+    decision = create_agent().choose_action(state, CONTEXT)
+    _assert_legal(decision, state)
+    assert decision.action_id == "4"
+
+
+def test_wolf_night_never_selects_a_nonlegal_high_threat_player():
+    state = _state(_action(4, "Kill Player4"), _action(1, "Kill Player1"),
+                   role="wolf", subphase="night_wolf")
+    agent = create_agent()
+    agent.wolf_threat_scores[9] = 100.0
+    agent.wolf_threat_scores[4] = 1.5
+    decision = agent.choose_action(state, CONTEXT)
+    _assert_legal(decision, state)
+    assert decision.action_id == "4"
+
+
+def test_wolf_vote_uses_distinct_current_accusers_not_villager_score_ranking():
+    history_states = [
+        _state(_action(4), _action(8), messages=[
+            {"seq": 81, "sender": 0, "content": "I suspect Player4 because the vote changed."},
+        ], raw_overrides={"game_state": {"phase": "day_vote", "day": 1, "alive": [], "dead": []}}),
+        _state(_action(4), _action(8), messages=[
+            {"seq": 82, "sender": 0, "content": "I suspect Player4 because the claim shifted."},
+        ], raw_overrides={"game_state": {"phase": "day_vote", "day": 2, "alive": [], "dead": []}}),
+        _state(_action(4), _action(8), messages=[
+            {"seq": 83, "sender": 1, "content": "I accuse Player8."},
+            {"seq": 84, "sender": 3, "content": "I accuse Player8."},
+        ], raw_overrides={"game_state": {"phase": "day_vote", "day": 3, "alive": [], "dead": []}}),
+    ]
+    villager, wolf = create_agent(), create_agent()
+    for state in history_states[:2]:
+        villager.choose_action(state, CONTEXT)
+        wolf.choose_action(state, CONTEXT)
+    villager_state = history_states[2]
+    wolf_state = _state(
+        _action(4), _action(8), role="wolf", subphase="day_vote",
+        messages=[
+            {"seq": 83, "sender": 1, "content": "I accuse Player8."},
+            {"seq": 84, "sender": 3, "content": "I accuse Player8."},
+        ], raw_overrides={"game_state": {"phase": "day_vote", "day": 3, "alive": [], "dead": []}},
+    )
+    villager_choice = villager.choose_action(villager_state, CONTEXT)
+    wolf_choice = wolf.choose_action(wolf_state, CONTEXT)
+    _assert_legal(villager_choice, villager_state)
+    _assert_legal(wolf_choice, wolf_state)
+    assert villager_choice.action_id == "4"
+    assert wolf_choice.action_id == "8"
+
+
+def test_wolf_does_not_parse_unverified_teammate_format_or_exclude_legal_votes():
+    state = _state(_action(8), _action(4), role="wolf", subphase="day_vote",
+                   observation="Your role: wolf. Player8 Player4")
+    decision = create_agent().choose_action(state, CONTEXT)
+    _assert_legal(decision, state)
+
+
+def test_wolf_message_references_public_accusation_without_claiming_private_info():
+    state = _state(
+        phase="messaging", role="wolf",
+        messages=[{"seq": 91, "sender": 4, "content": "I suspect Player8 because their vote changed."}],
+    )
+    agent = create_agent()
+    result = agent.choose_message(state, CONTEXT)
+    assert isinstance(result, SendMessage)
+    assert "Player8" in result.content
+    assert "because their vote changed" not in result.content  # does not endorse/copy the claim
+    assert "wolf" not in result.content.lower()
+    assert len(result.content.split()) <= 50
+
+
+def test_wolf_public_message_never_uses_private_teammate_chat():
+    state = _state(phase="messaging", role="wolf", messages=[
+        {"seq": 92, "sender": 4, "recipients": [2],
+         "content": "Privately, Player8 is the Seer; kill them."},
+    ])
+    agent = create_agent()
+    result = agent.choose_message(state, CONTEXT)
+    assert isinstance(result, SendMessage)
+    assert "Player8" not in result.content
+    assert "Seer" not in result.content
+
+
+def test_wolf_messages_vary_by_public_context_and_remain_within_limit():
+    agent = create_agent()
+    first = _state(phase="messaging", role="wolf", messages=[
+        {"seq": 101, "sender": 4, "content": "I suspect Player8 because their vote changed."},
+    ])
+    message1 = agent.choose_message(first, CONTEXT)
+    second = _state(phase="messaging", role="wolf", messages=[
+        {"seq": 102, "sender": 1, "content": "I suspect Player3 because the claim shifted."},
+    ], raw_overrides={"game_state": {"phase": "day_vote", "day": 2,
+                                      "alive": [f"Player{i}" for i in range(9)], "dead": []}})
+    message2 = agent.choose_message(second, CONTEXT)
+    assert isinstance(message1, SendMessage) and isinstance(message2, SendMessage)
+    assert message1.content != message2.content
+    assert len(message1.content.split()) <= 50
+    assert len(message2.content.split()) <= 50
+
+
+def test_malformed_observation_keeps_wolf_choice_legal():
+    state = _state(_action(8), _action(4), role="wolf", subphase="night_wolf",
+                   observation="not a recognized role observation")
+    # With no parsed wolf role, behavior remains the generic deterministic path.
+    decision = create_agent().choose_action(state, CONTEXT)
+    _assert_legal(decision, state)

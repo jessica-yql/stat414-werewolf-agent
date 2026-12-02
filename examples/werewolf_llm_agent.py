@@ -21,6 +21,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from examples.llm.providers import provider_from_env
+from examples.llm.werewolf_experiment import WerewolfExperiment
 from examples.llm_agent import LLMAgent, _accepts_timeout
 
 STRATEGY_FILE = Path(__file__).with_name("werewolf_strategy.md")
@@ -35,14 +36,17 @@ class StrategyProvider:
         self._strategy = strategy.strip()
         self._takes_timeout = _accepts_timeout(inner)
 
-    def complete_structured(self, messages, name, schema, **kwargs):
+    def prepare_messages(self, messages):
         if _is_werewolf(messages):
             system = dict(messages[0])
             system["content"] = f"{system['content']}\n\nHow to play Werewolf (your strategy):\n{self._strategy}"
             messages = [system, *messages[1:]]  # a copy: the caller's list is left alone
+        return messages
+
+    def complete_structured(self, messages, name, schema, **kwargs):
         if not self._takes_timeout:
             kwargs.pop("timeout", None)
-        return self._inner.complete_structured(messages, name, schema, **kwargs)
+        return self._inner.complete_structured(self.prepare_messages(messages), name, schema, **kwargs)
 
     def __getattr__(self, item):  # anything else a game's player asks of the provider
         return getattr(self._inner, item)
@@ -56,7 +60,17 @@ def _is_werewolf(messages) -> bool:
         return False
 
 
+class WerewolfAgent(LLMAgent):
+    def on_match_end(self, state, context, duration_seconds):
+        experiment = self._experiment_for(context)
+        if experiment is not None:
+            experiment.finish(state, context, duration_seconds)
+
+
 def create_agent() -> LLMAgent:
     load_dotenv()  # no-op if already loaded; never overrides real env vars
     strategy = STRATEGY_FILE.read_text(encoding="utf-8")
-    return LLMAgent(StrategyProvider(provider_from_env(), strategy))
+    provider = provider_from_env()
+    return WerewolfAgent(
+        StrategyProvider(provider, strategy), experiment=WerewolfExperiment(getattr(provider, "model", None))
+    )

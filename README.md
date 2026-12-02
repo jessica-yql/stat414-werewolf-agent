@@ -478,6 +478,110 @@ complete, copy-pasteable starting points.
 Run any of them with `--agent`, for example
 `python -m agent --match --agent examples.smoke_agent`.
 
+### Local Werewolf experiments
+
+The Werewolf LLM example writes one JSONL file per run under the gitignored
+`.werewolf-experiments/` directory. Set `WEREWOLF_AGENT_VERSION` to a short
+version label when comparing changes. It defaults to `starter-baseline-v1`.
+
+```sh
+python scripts/summarize_werewolf_experiments.py
+```
+
+The summary groups runs by agent version, model, and role. It includes
+incomplete runs and reports how many requests returned token counts. Token
+totals sum the counts the provider supplied.
+
+Join `decision_input`, `inference_request`, and `decision_output` on
+`decision_id` within a file. Inputs include seat-visible observations, vote
+history, legal actions, and recent messages. Requests include parsed model
+responses and timings. Outputs include the selected move or message and
+whether it was a fallback. The selected decision is recorded before submission.
+Run duration measures elapsed time in the game loop.
+
+For offline replay, use the decision records as gameplay evidence and
+reserve `match_end` for evaluation labels. It can contain role information
+that was revealed after play. Keep the JSONL files private because they
+contain role observations and can include private chat.
+
+### Compact Werewolf variant
+
+Select `--agent examples.werewolf_llm_agent` for the instrumented starter or
+`--agent examples.werewolf_compact_agent` for the compact variant. The latter
+preserves all observed substantive chat and the existing two discussion
+decisions per window. It uses a fixed public move explanation when safeguards
+are enabled. The private experiment log retains the parsed model explanation.
+
+On the compact entry point, set `WEREWOLF_SAFEGUARDS=0` for a prompt-only
+experiment, or `WEREWOLF_COMPACT_PROMPT=0` to use the starter prompt with
+safeguards. The default experiment label records both settings.
+
+Compare prompts offline using a baseline JSONL file:
+
+```sh
+python -m scripts.replay_werewolf_prompts .werewolf-experiments/<run>.jsonl
+```
+
+Replay uses only the logged decision-time evidence. It reconstructs the
+starter prompt from the retained fields and applies the same UTF-8 byte
+count divided by four to both prompts. Provider-reported live usage appears
+separately. The script verifies preserved evidence and never calls a model.
+
+### Structured Werewolf memory
+
+Select `--agent examples.werewolf_memory_agent` for the match-local memory
+variant. It uses the compact agent's request and privacy safeguards. It keeps
+the seat-visible ballot and death records, private role details, attributed
+chat, and acknowledged prior actions. An agent instance starts with empty
+memory. Public statements are attributed chat and are never promoted to
+confirmed role information.
+
+Vote counts use resolved player-to-player ballots. Missing, unresolved and
+abstain entries remain in the ledger without counting as targets. Target
+changes compare consecutive days with resolved targets on both days.
+Repeated targets count multiple ballots from one player against the same
+seat. Pair agreement counts identical targets over days when both players
+cast a resolved vote. Shared targets may occur on different days, and
+reciprocity means each voted for the other at least once. Revealed-role
+counts use only revelations already seen. Message counts describe observed
+chat, so zero does not establish silence.
+
+```sh
+python -m scripts.replay_werewolf_memory .werewolf-experiments/*.jsonl
+```
+
+Replay compares compact and memory prompt estimates using four UTF-8 bytes
+per token and audits a small set of recognizable voting and silence claims.
+It processes records in order, excludes terminal results, and uses the
+recorded chat windows. Historical chat without message indices can only be
+deduplicated by overlapping windows. An earlier log's selected action is
+marked as such because it lacks a submission acknowledgement.
+
+### Strategic evidence variant
+
+Select `--agent examples.werewolf_strategic_agent` with
+`OPENAI_MODEL=openai/gpt-oss-20b`. This variant adds explicit phase and evidence
+availability, public support by unique speakers, explicit vote commitments,
+and consequential unverified claims to the existing structured-memory prompt.
+Recognized commitments are the latest observed commitment per speaker and
+may be stale. Message counts include repetitions. Independent support
+excludes our own seat, known wolf allies, and the target's self-accusations.
+Unrecognized wording remains in the attributed transcript.
+
+Discussion still offers two decisions. The runner accepts sending a message
+or ending participation, so it cannot reserve a slot by pausing and resuming.
+The early and final opportunities get separate objectives.
+
+Outcome events appear separately as `observed_match_outcome` in the private
+JSONL. They include tallies and deaths delivered by the server, including
+snapshots returned while waiting after elimination. Terminal snapshots are
+marked explicitly and never used to build a prompt. The runner cannot
+recover tallies or causes that the server omits from observed snapshots.
+
+```sh
+python -m scripts.replay_werewolf_strategy .werewolf-experiments/*.jsonl
+```
+
 ### Example LLM agent
 
 It's a reference, not a requirement — `agent/agent.py` can use any framework,

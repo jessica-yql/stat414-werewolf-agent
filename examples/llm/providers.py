@@ -23,6 +23,11 @@ REQUEST_TIMEOUT_SECONDS = 60.0
 class ProviderError(RuntimeError):
     """The model request failed or its reply wasn't a JSON object."""
 
+    def __init__(self, message: str, *, status: int | None = None, retry_after: float | None = None):
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
+
 
 class LLMProvider(Protocol):
     model: str
@@ -58,6 +63,7 @@ class OpenAIProvider:
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         self.model = model
+        self.last_request: dict = {}
         self._http = httpx.Client(
             base_url=base_url.rstrip("/"),
             headers={"Authorization": f"Bearer {api_key}"},
@@ -71,6 +77,7 @@ class OpenAIProvider:
     def complete_structured(
         self, messages: list[dict], schema_name: str, schema: dict, *, timeout: float | None = None
     ) -> dict:
+        self.last_request = {}
         body = {
             "model": self.model,
             "messages": messages,
@@ -84,20 +91,44 @@ class OpenAIProvider:
         try:
             response = self._http.post("/chat/completions", json=body, **extra)
         except httpx.HTTPError as exc:
+            self.last_request["api_error"] = type(exc).__name__
             raise ProviderError(f"OpenAI request failed ({type(exc).__name__})") from None
+        self.last_request["http_status"] = response.status_code
         if response.status_code != 200:
-            raise ProviderError(f"OpenAI request failed (HTTP {response.status_code})")
+            self.last_request["api_error"] = "http_error"
+            retry_after = None
+            if response.status_code == 429:
+                header = response.headers.get("retry-after", "")
+                if header.isascii() and header.isdecimal() and len(header) <= 9:
+                    retry_after = float(header)
+            raise ProviderError(
+                f"OpenAI request failed (HTTP {response.status_code})",
+                status=response.status_code, retry_after=retry_after,
+            )
         try:
-            message = response.json()["choices"][0]["message"]
+            payload = response.json()
+            usage = payload.get("usage") if isinstance(payload, dict) else None
+            if isinstance(usage, dict):
+                self.last_request.update({
+                    key: usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+                    if type(usage.get(key)) is int and usage[key] >= 0
+                })
+            message = payload["choices"][0]["message"]
+            if not isinstance(message, dict):
+                raise TypeError
         except (ValueError, KeyError, IndexError, TypeError):
+            self.last_request["api_error"] = "missing_message"
             raise ProviderError("OpenAI response had no message") from None
         if message.get("refusal"):
+            self.last_request["api_error"] = "refusal"
             raise ProviderError("the model refused to answer")
         try:
             data = json.loads(message.get("content") or "")
-        except ValueError:
+        except (ValueError, TypeError):
+            self.last_request["api_error"] = "invalid_json"
             raise ProviderError("the model's reply was not valid JSON") from None
         if not isinstance(data, dict):
+            self.last_request["api_error"] = "non_object"
             raise ProviderError("the model's reply was not a JSON object")
         return data
 

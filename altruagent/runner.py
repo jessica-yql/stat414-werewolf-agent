@@ -800,14 +800,32 @@ def run_game(
     (``MCPToolError.local_error``) raises ``DecisionError`` at once. Any other
     error propagates immediately.
 
-    Returns the final ``GameState`` once the match is terminal.
+    Returns the final ``GameState`` once the match is terminal. An optional
+    ``on_match_end(state, context, duration_seconds)`` method receives that
+    terminal state and elapsed runner time for local reporting.
+    Optional ``on_game_observation(state, context)`` and
+    ``on_message_result(decision, result, context)`` methods receive nonterminal
+    states and successful chat submissions, respectively.
     """
     decision_fn = _resolve_decision_fn(choose_action)
     message_decision_fn = _resolve_message_decision_fn(choose_action)
     result_hook = _resolve_result_hook(choose_action)
+    observation_hook = getattr(choose_action, "on_game_observation", None)
+    message_result_hook = getattr(choose_action, "on_message_result", None)
+    match_end_hook = getattr(choose_action, "on_match_end", None)
+    started = now() if callable(match_end_hook) else None
     long_poll_supported = True
     config_fetched = False
     retry = _TransientRetry(sleep=sleep, now=now, log=log)
+
+    def finish(state: GameState, result: dict) -> GameState:
+        final = _terminal_game_state(state, result)
+        if started is not None:
+            try:
+                match_end_hook(final, context, now() - started)
+            except Exception:
+                log("[runner] Match reporting hook failed.")
+        return final
 
     def read(call: Callable[[], Any], *, settles: bool = True) -> Any:
         """One read of the game (safe to repeat), retried in place after a
@@ -861,7 +879,10 @@ def run_game(
     while True:
         if state.is_terminal:
             result = read(game.get_result)
-            return _terminal_game_state(state, result)
+            return finish(state, result)
+
+        if callable(observation_hook):
+            observation_hook(state, context)
 
         if state.raw.get("eliminated"):
             state = wait(state, _last_message_seq(state))
@@ -907,6 +928,8 @@ def run_game(
                     continue
                 raise
             retry.succeeded()
+            if callable(message_result_hook) and isinstance(decision, SendMessage):
+                message_result_hook(decision, result, context)
             # send_message's own result already carries the post-call phase.
             # Terminating is idempotent server-side, so a contestant that
             # already terminated this round (or the default auto-terminate)
@@ -950,7 +973,7 @@ def run_game(
                 if decision is RESIGN:
                     result = game.resign()
                     if not _resign_left_game_running(result):
-                        return _terminal_game_state(state, result)
+                        return finish(state, result)
                     left_the_game = True
                 else:
                     # Only passed when the contestant supplied one, so agents

@@ -64,7 +64,7 @@ from __future__ import annotations
 import inspect
 import json
 import time
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from dotenv import load_dotenv
 
@@ -79,6 +79,9 @@ from altruagent import (
 from examples.llm import hok, pokemon, redalert
 from examples.llm.base import AdapterFactory, Choice, InvalidChoice, UnsupportedStructuredAction, object_schema
 from examples.llm.providers import LLMProvider, ProviderError, provider_from_env
+
+if TYPE_CHECKING:
+    from examples.llm.werewolf_experiment import WerewolfExperiment
 
 # Structured-action adapters, by template type. A future game that needs one
 # adds its module's adapters here; ordinary-action games need nothing.
@@ -147,6 +150,7 @@ class LLMAgent:
         realtime_players: dict[str, Callable[..., Any]] | None = None,
         log: Callable[[str], None] = print,
         clock: Callable[[], float] = time.monotonic,
+        experiment: WerewolfExperiment | None = None,
     ) -> None:
         self._provider = provider
         self._provider_takes_timeout = _accepts_timeout(provider)
@@ -155,6 +159,7 @@ class LLMAgent:
         self._realtime: Any = None  # this match's real-time player, created on first use
         self._log = log
         self._clock = clock
+        self._experiment = experiment
         self._transcript: list[dict] = []
         self._seen_messages: set[int] = set()
         self._round: int | None = None
@@ -169,14 +174,19 @@ class LLMAgent:
         if _is_realtime(state) or (context.game_type or "") in TEAM_GAMES:
             return self._realtime_player(context).choose_action(state, context)
         self._remember(state)
-        choice = self._action_choice(state)
+        choice = self._move_choice(state, context)
         value, answer = self._ask(choice, state, context, counter="decision_calls")
         if value is None:
             self._log(f"[llm] {choice.kind}: FALLBACK to a default legal action (no valid model answer in time)")
-            return WithReasoning(choice.fallback(), "Fallback: the model gave no valid answer, so a default legal action was played.")
-        summary = str(answer.get("reasoning_summary") or "").strip()[:REASONING_CHAR_LIMIT]
-        self._log(f"[llm] {choice.kind}: {summary or '(no summary)'}")
-        return WithReasoning(value, summary)
+            selected = WithReasoning(choice.fallback(), "Fallback: the model gave no valid answer, so a default legal action was played.")
+        else:
+            summary = self._public_summary(answer, context)
+            self._log(f"[llm] {choice.kind}: {summary or '(no summary)'}")
+            selected = WithReasoning(value, summary)
+        experiment = self._experiment_for(context)
+        if experiment is not None:
+            experiment.selection(context, selected, fallback=value is None)
+        return selected
 
     def _action_choice(self, state: GameState) -> Choice:
         if not state.legal_actions:
@@ -193,6 +203,12 @@ class LLMAgent:
                 "examples/llm_agent.py's STRUCTURED_ADAPTERS (see examples/llm/pokemon.py)."
             )
         return factory(templates[0], state)
+
+    def _move_choice(self, state, context):
+        return self._action_choice(state)
+
+    def _public_summary(self, answer, context):
+        return str(answer.get("reasoning_summary") or "").strip()[:REASONING_CHAR_LIMIT]
 
     def on_action_result(self, result: dict, context: DecisionContext) -> None:
         """The runner's report of each play_action answer; only a real-time
@@ -224,9 +240,10 @@ class LLMAgent:
             return TERMINATE_MESSAGING
         self._round_requests += 1
 
-        choice = _message_choice(state, requests_left=MESSAGE_REQUESTS_PER_ROUND - self._round_requests)
+        choice = self._discussion_choice(state, context, MESSAGE_REQUESTS_PER_ROUND - self._round_requests)
         value, _ = self._ask(choice, state, context, counter="message_calls")
-        if value is None:
+        fallback = value is None
+        if fallback:
             self._log("[llm] message: FALLBACK to ending the discussion round (no valid model answer in time)")
             value = TERMINATE_MESSAGING
         if value is TERMINATE_MESSAGING:
@@ -235,50 +252,91 @@ class LLMAgent:
         else:
             to = f"Player{value.recipients[0]}" if value.recipients else "everyone"
             self._log(f"[llm] message to {to}: {value.content}")
+        experiment = self._experiment_for(context)
+        if experiment is not None:
+            experiment.selection(context, value, fallback=fallback)
         return value
 
     # -- shared ---------------------------------------------------------------------
 
-    def _ask(self, choice: Choice, state: GameState, context: DecisionContext, *, counter: str):
+    def _discussion_choice(self, state, context, requests_left):
+        return _message_choice(state, requests_left=requests_left)
+
+    def _experiment_for(self, context: DecisionContext) -> WerewolfExperiment | None:
+        if context.game_type == "werewolf" and getattr(context, "session_id", None):
+            return self._experiment
+        return None
+
+    def build_prompt(self, choice, state, context):
+        prompt = {
+            "game_type": context.game_type,
+            "your_seat": context.seat_position,
+            "phase": state.phase,
+            "decision": choice.kind,
+            **choice.prompt,
+            "recent_messages": self._transcript[-TRANSCRIPT_LIMIT:],
+            "state": _state_json(state),
+        }
         messages = [
             {"role": "system", "content": _SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": json.dumps(
-                    {
-                        "game_type": context.game_type,
-                        "your_seat": context.seat_position,
-                        "phase": state.phase,
-                        "decision": choice.kind,
-                        **choice.prompt,
-                        "recent_messages": self._transcript[-TRANSCRIPT_LIMIT:],
-                        "state": _state_json(state),
-                    },
-                    ensure_ascii=False,
-                    default=str,
-                ),
-            },
+            {"role": "user", "content": json.dumps(prompt, ensure_ascii=False, default=str)},
         ]
+        return prompt, messages
+
+    def _request_deadline(self, state, context):
         budget = _time_budget(state, context)
-        deadline = None if budget is None else self._clock() + budget
+        return None if budget is None else self._clock() + budget
+
+    def _request_limit(self, deadline, context):
+        if deadline is None:
+            return {}
+        left = deadline - self._clock()
+        if left < MIN_ATTEMPT_SECONDS:
+            return None
+        return {"timeout": min(POKEMON_REQUEST_SECONDS, left)} if self._provider_takes_timeout else {}
+
+    def _retry_error(self, exc, context):
+        return True
+
+    def _ask(self, choice: Choice, state: GameState, context: DecisionContext, *, counter: str):
+        deadline = self._request_deadline(state, context)
+        prompt, messages = self.build_prompt(choice, state, context)
+        experiment = self._experiment_for(context)
+        if experiment is not None:
+            experiment.begin(state, context, choice, prompt)
         for attempt in range(1, MAX_ATTEMPTS + 1):
-            limit: dict = {}
-            if deadline is not None:
-                left = deadline - self._clock()
-                if left < MIN_ATTEMPT_SECONDS:
-                    self._log(f"[llm] {choice.kind}: out of time for another model call")
-                    break
-                if self._provider_takes_timeout:
-                    limit["timeout"] = min(POKEMON_REQUEST_SECONDS, left)
+            limit = self._request_limit(deadline, context)
+            if limit is None:
+                self._log(f"[llm] {choice.kind}: out of time for another model call or provider unavailable")
+                break
             setattr(self, counter, getattr(self, counter) + 1)
+            answer = None
+            error = "unexpected_error"
+            started = time.monotonic() if experiment is not None else None
+            elapsed = None
             try:
                 answer = self._provider.complete_structured(messages, choice.kind, choice.schema, **limit)
-                return choice.build(answer), answer
+                if started is not None:
+                    elapsed = time.monotonic() - started
+                value = choice.build(answer)
+                error = None
+                return value, answer
             except (ProviderError, InvalidChoice) as exc:
+                if started is not None and elapsed is None:
+                    elapsed = time.monotonic() - started
+                error = type(exc).__name__
                 self._log(f"[llm] {choice.kind}: invalid model response (attempt {attempt}/{MAX_ATTEMPTS}): {exc}")
+                if not self._retry_error(exc, context):
+                    break
                 messages.append(
                     {"role": "user", "content": f"That answer was invalid: {exc}. Answer again using only the given options."}
                 )
+            finally:
+                if experiment is not None:
+                    if elapsed is None:
+                        elapsed = time.monotonic() - started
+                    experiment.request(context, attempt, elapsed * 1000,
+                                       getattr(self._provider, "last_request", {}), answer, error)
         return None, None
 
     def _remember(self, state: GameState) -> None:

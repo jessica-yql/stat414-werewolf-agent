@@ -1,5 +1,8 @@
 # Secrets — never commit
 .env
+.env.*
+!.env.example
+/.werewolf-experiments/
 
 # Leftover backup from an abnormally terminated scripts/smoke_game.py
 # --concurrent run (it swaps agent/agent.py's contents temporarily and

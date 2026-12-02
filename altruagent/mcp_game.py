@@ -53,10 +53,11 @@ class MCPGameSession:
     def _mcp_url(self) -> str:
         return f"{self.game_server_url}/mcp"
 
-    def _call(self, tool: str, arguments: dict) -> dict:
-        return call_tool(self._client, self._mcp_url(), tool, arguments)
+    def _call(self, tool: str, arguments: dict, *, timeout_seconds: float | None = None) -> dict:
+        options = {"timeout_seconds": timeout_seconds} if timeout_seconds is not None else {}
+        return call_tool(self._client, self._mcp_url(), tool, arguments, **options)
 
-    def get_state(self) -> GameState:
+    def get_state(self, *, timeout_seconds: float | None = None) -> GameState:
         """``get_game_state`` — this agent's current view of the match.
         When this agent can act, the payload embeds ``legal_actions`` for the
         same ``state_version``, parsed onto ``GameState.legal_actions`` — no
@@ -64,7 +65,8 @@ class MCPGameSession:
         ``termination_reason`` are still absent (see ``get_result``, only
         relevant once terminal).
         """
-        data = self._call("get_game_state", {"session_id": self.session_id})
+        options = {"timeout_seconds": timeout_seconds} if timeout_seconds is not None else {}
+        data = self._call("get_game_state", {"session_id": self.session_id}, **options)
         return GameState.from_mcp_state(data)
 
     def wait_for_update(
@@ -107,7 +109,7 @@ class MCPGameSession:
         """
         return self._call("get_game_config", {"game_type": game_type})
 
-    def get_legal_actions(self) -> dict:
+    def get_legal_actions(self, *, timeout_seconds: float | None = None) -> dict:
         """``get_legal_actions`` — the actions available right now, plus the
         ``state_version`` to use for the next ``play_action`` call. Usually
         unnecessary (``get_state()`` already embeds it when this agent can
@@ -115,7 +117,8 @@ class MCPGameSession:
         it (the state moved between the server's two reads). Returns the raw
         dict (``{"session_id","state_version","actions"}``).
         """
-        return self._call("get_legal_actions", {"session_id": self.session_id})
+        options = {"timeout_seconds": timeout_seconds} if timeout_seconds is not None else {}
+        return self._call("get_legal_actions", {"session_id": self.session_id}, **options)
 
     def play_action(
         self,

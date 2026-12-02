@@ -550,3 +550,15 @@ def test_the_read_timeout_reaches_the_real_connection(monkeypatch, silent_server
     assert time.monotonic() - started < 10
     assert "ReadTimeout" in str(exc_info.value)
     assert is_transient_error(exc_info.value)
+
+
+def test_bounded_werewolf_recovery_read_cancels_a_silent_connection(monkeypatch, silent_server):
+    monkeypatch.setattr(mcp_transport, "MCP_READ_TIMEOUT_SECONDS", 5.0)
+    client = FakeClient()
+    try:
+        started = time.monotonic()
+        with pytest.raises(MCPToolError, match="recovery read"):
+            call_tool(client, silent_server, "get_legal_actions", {"session_id": "s-1"}, timeout_seconds=0.1)
+        assert time.monotonic() - started < 2.0
+    finally:
+        mcp_transport.close_connections(client)

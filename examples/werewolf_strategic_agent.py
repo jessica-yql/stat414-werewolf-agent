@@ -60,7 +60,40 @@ class StrategicExperiment(WerewolfExperiment):
 
 
 class StrategicWerewolfAgent(MemoryWerewolfAgent):
+    def __init__(self, provider, **kwargs):
+        super().__init__(provider, **kwargs)
+        self._malformed_evidence_warnings = set()
+
+    def _safe_evidence_state(self, state):
+        game = _game_state(state)
+        updated = {}
+        for key in ("vote_history", "dead"):
+            if key not in game or game[key] is None:
+                continue
+            rows = game[key]
+            valid = []
+            if isinstance(rows, list):
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    if key == "vote_history":
+                        if type(row.get("day")) is not int or not isinstance(row.get("votes"), dict):
+                            continue
+                    elif not isinstance(row.get("player"), str) and type(row.get("player")) is not int:
+                        continue
+                    valid.append(row)
+                if len(valid) == len(rows):
+                    continue
+            updated[key] = valid
+            if key not in self._malformed_evidence_warnings:
+                self._malformed_evidence_warnings.add(key)
+                self._log(f"[werewolf] Ignoring malformed {key}; previously observed evidence retained.")
+        if not updated:
+            return state
+        return replace(state, raw={**state.raw, "game_state": {**game, **updated}})
+
     def on_game_observation(self, state, context):
+        state = self._safe_evidence_state(state)
         experiment = self._experiment_for(context)
         if experiment is not None:
             experiment.observe_outcomes(state, context)
@@ -70,7 +103,7 @@ class StrategicWerewolfAgent(MemoryWerewolfAgent):
     def on_match_end(self, state, context, duration_seconds):
         experiment = self._experiment_for(context)
         if experiment is not None:
-            experiment.observe_outcomes(state, context, terminal=True)
+            experiment.observe_outcomes(self._safe_evidence_state(state), context, terminal=True)
         super().on_match_end(state, context, duration_seconds)
 
     def _discussion_choice(self, state, context, requests_left):

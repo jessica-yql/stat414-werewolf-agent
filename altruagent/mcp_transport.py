@@ -408,7 +408,7 @@ class MCPConnection:
 
     # -- synchronous API ----------------------------------------------------
 
-    def call_tool(self, name: str, arguments: dict) -> dict:
+    def call_tool(self, name: str, arguments: dict, *, timeout_seconds: float | None = None) -> dict:
         """Call one MCP tool and return its parsed result payload as a dict.
 
         Raises ``MCPToolError`` for application-level tool errors and for
@@ -418,6 +418,14 @@ class MCPConnection:
         """
         _check_arguments(name, arguments)
         token = self._client._current_access_token()
+        if timeout_seconds is not None:
+            try:
+                return _parse_result(name, self._attempt(name, arguments, token, timeout_seconds=timeout_seconds))
+            except _AttemptFailed as failed:
+                http_exc = _find_http_status_error(failed.cause)
+                if http_exc is not None:
+                    raise _wrap_http_status_error(name, http_exc) from failed.cause
+                raise MCPToolError(f"MCP recovery read {name!r} failed", status_code=None, error_code=None) from failed.cause
         try:
             return _parse_result(name, self._attempt(name, arguments, token))
         except _AttemptFailed as failed:
@@ -507,10 +515,15 @@ class MCPConnection:
         asyncio.set_event_loop(loop)
         loop.run_forever()
 
-    def _attempt(self, name: str, arguments: dict, token: str) -> types.CallToolResult:
+    def _attempt(self, name: str, arguments: dict, token: str, *, timeout_seconds: float | None = None) -> types.CallToolResult:
         future = asyncio.run_coroutine_threadsafe(self._acall(name, arguments, token), self._ensure_loop())
         try:
-            return future.result()
+            return future.result(timeout=timeout_seconds)
+        except concurrent.futures.TimeoutError as exc:
+            future.cancel()
+            if timeout_seconds is None:
+                raise
+            raise _AttemptFailed(exc, reused=False) from exc
         except concurrent.futures.CancelledError as exc:
             # close() from another thread cancelled this call.
             raise _AttemptFailed(_ConnectionClosed("the MCP connection was closed"), reused=False) from exc
@@ -746,6 +759,7 @@ def call_tool(
     arguments: dict,
     *,
     httpx_client_factory=None,
+    timeout_seconds: float | None = None,
 ) -> dict:
     """Call one MCP tool and return its parsed result payload as a plain dict.
 
@@ -763,7 +777,8 @@ def call_tool(
     production callers never pass it.
     """
     connection = _shared_connection(client, mcp_url, httpx_client_factory) if session_reuse_enabled() else None
+    options = {"timeout_seconds": timeout_seconds} if timeout_seconds is not None else {}
     if connection is not None:
-        return connection.call_tool(name, arguments)
+        return connection.call_tool(name, arguments, **options)
     with MCPConnection(client, mcp_url, httpx_client_factory=httpx_client_factory) as one_shot:
-        return one_shot.call_tool(name, arguments)
+        return one_shot.call_tool(name, arguments, **options)

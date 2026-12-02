@@ -257,7 +257,15 @@ class OfficialAgentClient:
         with self._lock:
             data = self._client.request("GET", ASSIGNMENTS_PATH)
         rows = data.get("assignments") if isinstance(data, dict) else None
-        return [OfficialAssignment.from_dict(row) for row in rows or [] if isinstance(row, dict)]
+        if not isinstance(rows, list) or any(
+            not isinstance(row, dict)
+            or any(not isinstance(row.get(key), str) or not row[key].strip() for key in ("seat_id", "match_id"))
+            or (row.get("game_type") is not None and not isinstance(row["game_type"], str))
+            for row in rows
+        ):
+            # Do not mistake a corrupt snapshot for seats going away.
+            raise PlatformError("Malformed tournament assignment response", status_code=None)
+        return [OfficialAssignment.from_dict(row) for row in rows]
 
     def grant(self, seat_id: str, execution_id: str) -> SeatGrant:
         """``POST /tournament/agent/assignments/:seatId/grant`` — acquire (or

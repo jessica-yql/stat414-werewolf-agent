@@ -729,6 +729,7 @@ def run_tournament_once(
         to_start.setdefault(assignment.match_id or seat_id, []).append(assignment)
     session_token = getattr(official, "session_token", None)
     for group in to_start.values():
+        started_assignments = []
         for assignment in group:
             seat_id = assignment.seat_id
             worker_input = TournamentWorkerInput(
@@ -737,15 +738,25 @@ def run_tournament_once(
                 tournament_id=assignment.tournament_id,
                 agent_session=session_token() if callable(session_token) else None,
             )
-            process = process_factory(target=_tournament_process_entry, args=(worker_input,), daemon=True)
-            process.start()
+            try:
+                process = process_factory(target=_tournament_process_entry, args=(worker_input,), daemon=True)
+                process.start()
+            except OSError:
+                failures = state.seat_failures.get(seat_id, 0) + 1
+                delay = min(SEAT_FAILURE_BACKOFF_MAX_SECONDS, 2 ** min(failures, 8))
+                state.seat_failures[seat_id] = failures
+                state.failed_until[seat_id] = current_time + delay
+                say(seat_id, f"Could not start the match worker; retrying in {delay:.0f}s if still assigned.")
+                continue
             state.registry.start(seat_id, process)
+            started_assignments.append(assignment)
             state.started_at[seat_id] = current_time
             state.seat_games[seat_id] = assignment
             state.stopped.pop(seat_id, None)
-        for line in describe_assignment(group[0], now=wall_now(), players=len(group)):
-            log(line)
-        log("Starting match...")
+        if started_assignments:
+            for line in describe_assignment(started_assignments[0], now=wall_now(), players=len(started_assignments)):
+                log(line)
+            log("Starting match...")
 
     for seat_id in state.registry.keys():
         if seat_id in listed:

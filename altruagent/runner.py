@@ -107,6 +107,7 @@ state's), never something `choose_action`/`choose_message` supply or manage.
 from __future__ import annotations
 
 import linecache
+import math
 import os
 import random
 import re
@@ -874,6 +875,22 @@ def run_game(
         sleep(wait_seconds)
         return read(game.get_state)
 
+    empty_deadline = None
+    empty_rereads = 0
+
+    def recovery_read(call, deadline):
+        remaining = deadline - now()
+        if remaining <= 0:
+            raise DecisionError("Werewolf legal-action recovery ran out of time.")
+        try:
+            if isinstance(game, MCPGameSession):
+                return call(timeout_seconds=min(1.0, remaining))
+            return call()
+        except AltruAgentError as exc:
+            if _is_retried(exc) or getattr(exc, "error_code", None) in _RACE_ERROR_CODES:
+                return None
+            raise
+
     state = read(game.get_state)
 
     while True:
@@ -883,6 +900,9 @@ def run_game(
 
         if callable(observation_hook):
             observation_hook(state, context)
+
+        if not state.is_current_actor or state.phase == _MESSAGING_PHASE or state.raw.get("eliminated"):
+            empty_deadline, empty_rereads = None, 0
 
         if state.raw.get("eliminated"):
             state = wait(state, _last_message_seq(state))
@@ -947,7 +967,49 @@ def run_game(
             if realtime and not config_fetched:
                 config_fetched = True
                 context = _with_game_config(game, context)
-            if state.raw.get("legal_actions") is None:
+            if (context.game_type == "werewolf" and not realtime and not state.legal_actions
+                    and (state.raw.get("legal_actions") is not None or empty_deadline is not None)):
+                clock = now()
+                remaining = state.raw.get("moving_seconds_left")
+                if empty_deadline is None:
+                    empty_deadline = clock + 4.0
+                    if type(remaining) in (int, float) and math.isfinite(remaining):
+                        empty_deadline = min(empty_deadline, clock + remaining - 2.0)
+                    log("[runner] Werewolf active turn has no legal actions; refreshing once.")
+                    legal = recovery_read(game.get_legal_actions, empty_deadline)
+                    after_refresh = now()
+                    if after_refresh >= empty_deadline:
+                        raise DecisionError("Werewolf legal-action recovery ran out of time.")
+                    if (isinstance(legal, dict) and legal.get("state_version") == state.state_version
+                            and isinstance(legal.get("actions"), list)):
+                        state.legal_actions = [
+                            LegalAction.from_dict(action) for action in legal["actions"]
+                            if isinstance(action, dict) and type(action.get("action_id")) in (str, int)
+                            and action["action_id"] != ""
+                        ]
+                        if type(remaining) in (int, float) and math.isfinite(remaining):
+                            state = replace(state, raw={
+                                **state.raw, "moving_seconds_left": remaining - (after_refresh - clock),
+                            })
+                elif type(remaining) in (int, float) and math.isfinite(remaining):
+                    empty_deadline = min(empty_deadline, clock + remaining - 2.0)
+                if not state.legal_actions:
+                    fresh = None
+                    while empty_rereads < 3:
+                        delay = 0.25 * 2 ** empty_rereads
+                        if now() + delay >= empty_deadline:
+                            break
+                        sleep(delay)
+                        empty_rereads += 1
+                        fresh = recovery_read(game.get_state, empty_deadline)
+                        if fresh is not None:
+                            state = fresh
+                            break
+                    if fresh is None or now() >= empty_deadline:
+                        raise DecisionError("Werewolf active turn still has no legal actions after bounded recovery.")
+                    continue
+                empty_deadline, empty_rereads = None, 0
+            elif state.raw.get("legal_actions") is None:
                 # The server omits legal_actions when a move landed between
                 # its state and legal-actions reads; fetch them directly.
                 legal = read(game.get_legal_actions, settles=False)  # the move that follows settles
@@ -956,6 +1018,8 @@ def run_game(
                 ]
                 state.state_version = int(legal.get("state_version", state.state_version))
 
+            if state.legal_actions:
+                empty_deadline, empty_rereads = None, 0
             decision = _validate_decision(
                 _invoke_decision(decision_fn, state, context), state.legal_actions
             )

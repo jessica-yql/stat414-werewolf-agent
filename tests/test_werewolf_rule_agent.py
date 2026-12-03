@@ -16,7 +16,10 @@ from examples.werewolf_rule_agent import (
     extract_public_messages,
     extract_role,
     extract_seer_observation,
+    extract_public_roles,
+    extract_public_vote_records,
     extract_vote_history,
+    parse_seer_investigations,
 )
 
 
@@ -37,7 +40,7 @@ def _state(*actions: dict, role: str = "villager", subphase: str = "day_vote",
         "players": [{"position": i, "name": f"Player{i}", "agent_id": f"a{i}"} for i in range(player_count)],
         "eliminated": False,
         "messaging_enabled": phase == "messaging",
-        "game_state": {"phase": subphase, "day": 1, "alive": [f"Player{i}" for i in range(9)], "dead": []},
+        "game_state": {"phase": subphase, "day": 1, "alive": [f"Player{i}" for i in range(player_count)], "dead": []},
         "new_messages": messages or [],
     }
     if raw_overrides:
@@ -448,3 +451,267 @@ def test_malformed_observation_keeps_wolf_choice_legal():
     # With no parsed wolf role, behavior remains the generic deterministic path.
     decision = create_agent().choose_action(state, CONTEXT)
     _assert_legal(decision, state)
+
+
+SEER_OBSERVATION = """Your role: SEER
+Your investigations: Player0 is villager, Player1 is villager
+
+Day 2 | phase day_vote | alive 5/7
+Living: Player2, Player3, Player4, Player5, Player6
+Dead:
+  day 1: Player0 was villager (eliminated by vote)
+  day 2: Player1 was villager (killed at night)
+Day 1 vote: Player0 -> Player1, Player1 -> Player2, Player2 -> Player3
+"""
+
+
+def _seer_state(*actions: dict, observation: str = SEER_OBSERVATION,
+                phase: str = "moving", subphase: str = "night_seer", day: int = 2,
+                alive: list[str] | None = None, dead: list[dict] | None = None,
+                vote_history: list[dict] | None = None, messages: list[dict] | None = None,
+                player_count: int = 7) -> GameState:
+    return _state(
+        *actions,
+        role="seer",
+        subphase=subphase,
+        phase=phase,
+        messages=messages,
+        observation=observation,
+        player_count=player_count,
+        raw_overrides={
+            "game_state": {
+                "phase": subphase,
+                "day": day,
+                "alive": alive if alive is not None else [f"Player{i}" for i in range(player_count)],
+                "dead": dead or [],
+                "vote_history": vote_history or [],
+            }
+        },
+    )
+
+
+def test_parse_one_and_multiple_seer_investigation_results_exact_observed_form():
+    assert parse_seer_investigations("Your role: SEER\nYour investigations: Player4 is villager") == {
+        4: "villager"
+    }
+    assert parse_seer_investigations(
+        "Your role: SEER\nYour investigations: Player0 is villager,  Player11 is WEREWOLF"
+    ) == {0: "villager", 11: "werewolf"}
+
+
+@pytest.mark.parametrize("text", [None, "", "Your role: SEER", "Your investigations: Player2 was wolf",
+                                   "Your investigations: Player2 is wolf", "Your investigations: Player is villager"])
+def test_seer_investigation_parser_safely_ignores_missing_or_malformed_results(text):
+    assert parse_seer_investigations(text) == {}
+
+
+def test_seer_investigation_parser_rejects_a_malformed_result_list_as_a_whole():
+    assert parse_seer_investigations(
+        "Your role: SEER\nYour investigations: Player2 is villager, Player3 was wolf"
+    ) == {}
+
+
+def test_seer_investigation_memory_merges_new_results_and_ignores_duplicates():
+    agent = create_agent()
+    first = _seer_state(_action(3, "Investigate Player3"),
+                        observation="Your role: SEER\nYour investigations: Player0 is villager")
+    added = _seer_state(_action(3, "Investigate Player3"),
+                        observation="Your role: SEER\nYour investigations: Player0 is villager, Player1 is werewolf")
+    agent._remember_public_state(first)
+    agent._remember_public_state(first)
+    agent._remember_public_state(added)
+    assert agent.seer_investigations == {0: "villager", 1: "werewolf"}
+
+
+def test_actual_vote_history_and_death_fields_map_display_names_to_seats():
+    display_names = [f"Reference Easy (Player{i}, AWS)" for i in range(7)]
+    state = _seer_state(
+        _action(3),
+        observation="Your role: SEER\nYour investigations:",
+        alive=[display_names[i] for i in range(2, 7)],
+        dead=[
+            {"day": 1, "player": display_names[0], "role": "Villager", "cause": "vote"},
+            {"day": 2, "player": display_names[1], "role": "Werewolf", "cause": "night_kill"},
+        ],
+        vote_history=[{
+            "day": 1,
+            "votes": {display_names[0]: display_names[1], display_names[2]: display_names[0]},
+            "eliminated": display_names[0],
+        }],
+    )
+    assert extract_public_roles(state) == {0: "villager", 1: "werewolf"}
+    assert extract_public_vote_records(state) == [{
+        "day": 1, "votes": {0: 1, 2: 0}, "eliminated": 0,
+    }]
+
+
+def test_seer_investigation_skips_self_dead_confirmed_and_prior_targets():
+    state = _seer_state(
+        *[_action(i, f"Investigate Player{i}") for i in range(7)],
+        observation="Your role: SEER\nYour investigations: Player0 is villager, Player1 is werewolf",
+        alive=["Player2", "Player4", "Player5", "Player6"],
+        dead=[{"day": 1, "player": "Player3", "role": "Villager", "cause": "vote"}],
+    )
+    decision = create_agent().choose_action(state, CONTEXT)
+    _assert_legal(decision, state)
+    assert decision.action_id in {"4", "5", "6"}
+
+
+def test_seer_investigation_prioritizes_suspicious_living_legal_target():
+    state = _seer_state(
+        _action(4, "Investigate Player4"), _action(5, "Investigate Player5"),
+        observation="Your role: SEER\nYour investigations:",
+        alive=["Player2", "Player4", "Player5"],
+        messages=[{"seq": 111, "sender": 1,
+                   "content": "I suspect Player5 because their vote contradicts yesterday's claim."}],
+    )
+    decision = create_agent().choose_action(state, CONTEXT)
+    _assert_legal(decision, state)
+    assert decision.action_id == "5"
+
+
+@pytest.mark.parametrize("player_count", [7, 12])
+def test_seer_investigation_uses_deterministic_legal_fallback_without_evidence(player_count):
+    high_seat = player_count - 1
+    state = _seer_state(
+        _action(high_seat), _action(4),
+        observation="Your role: SEER\nYour investigations:",
+        alive=[f"Player{i}" for i in range(player_count)],
+        player_count=player_count,
+    )
+    decision = create_agent().choose_action(state, CONTEXT)
+    _assert_legal(decision, state)
+    assert decision.action_id == "4"
+
+
+def test_seer_investigation_raises_when_every_target_is_confirmed_or_previously_checked():
+    state = _seer_state(
+        _action(0), _action(1), _action(2),
+        observation="Your role: SEER\nYour investigations: Player0 is villager, Player1 is werewolf",
+    )
+    with pytest.raises(ValueError, match="no legal, living, uninvestigated target"):
+        create_agent().choose_action(state, CONTEXT)
+
+
+def test_seer_votes_for_confirmed_werewolf_and_never_for_confirmed_villager():
+    state = _seer_state(
+        _action(0), _action(1), _action(4),
+        subphase="day_vote",
+        observation="Your role: SEER\nYour investigations: Player0 is villager, Player1 is werewolf",
+    )
+    decision = create_agent().choose_action(state, CONTEXT)
+    _assert_legal(decision, state)
+    assert decision.action_id == "1"
+
+
+def test_seer_voting_falls_back_to_suspicion_when_confirmed_wolf_is_not_legal():
+    state = _seer_state(
+        _action(0), _action(3), _action(4),
+        subphase="day_vote",
+        observation="Your role: SEER\nYour investigations: Player0 is villager, Player1 is werewolf",
+        messages=[{"seq": 121, "sender": 5,
+                   "content": "I suspect Player4 because their account changed."}],
+    )
+    decision = create_agent().choose_action(state, CONTEXT)
+    _assert_legal(decision, state)
+    assert decision.action_id == "4"
+
+
+def test_seer_vote_uses_vote_history_against_revealed_roles_conservatively():
+    votes = [
+        {"day": 1, "votes": {"Player3": "Player0", "Player4": "Player1"}, "eliminated": "Player0"},
+        {"day": 2, "votes": {"Player3": "Player0", "Player4": "Player1"}, "eliminated": "Player1"},
+    ]
+    deaths = [
+        {"day": 1, "player": "Player0", "role": "Villager", "cause": "vote"},
+        {"day": 2, "player": "Player1", "role": "Werewolf", "cause": "night_kill"},
+    ]
+    state = _seer_state(
+        _action(3), _action(4),
+        observation="Your role: SEER\nYour investigations:",
+        alive=["Player2", "Player3", "Player4", "Player5", "Player6"],
+        dead=deaths, vote_history=votes,
+    )
+    agent = create_agent()
+    decision = agent.choose_action(state, CONTEXT)
+    _assert_legal(decision, state)
+    # Player3 repeatedly voted against the confirmed Villager. Player4 voted
+    # against the confirmed Wolf and receives only modest negative weight.
+    assert decision.action_id == "3"
+    assert agent._seer_scores()[3] > agent._seer_scores()[4]
+
+
+def test_seer_discussion_reveals_confirmed_wolf_finding_accurately():
+    state = _seer_state(
+        phase="messaging", subphase="day_vote",
+        observation="Your role: SEER\nYour investigations: Player4 is werewolf",
+    )
+    message = create_agent().choose_message(state, CONTEXT)
+    assert isinstance(message, SendMessage)
+    assert "I am the Seer" in message.content
+    assert "Player4" in message.content and "Werewolf" in message.content
+    assert "vote for Player4" in message.content
+    assert len(message.content.split()) <= 50
+
+
+def test_seer_does_not_reveal_identity_for_only_villager_results_on_day_one():
+    state = _seer_state(
+        phase="messaging", subphase="day_vote", day=1,
+        observation="Your role: SEER\nYour investigations: Player0 is villager",
+    )
+    message = create_agent().choose_message(state, CONTEXT)
+    assert message is TERMINATE_MESSAGING
+
+
+def test_seer_discussion_asks_about_a_vote_against_publicly_revealed_villager():
+    state = _seer_state(
+        phase="messaging", subphase="day_vote",
+        observation="Your role: SEER\nYour investigations:",
+        dead=[{"day": 1, "player": "Player0", "role": "Villager", "cause": "vote"}],
+        vote_history=[{"day": 1, "votes": {"Player3": "Player0"}, "eliminated": "Player0"}],
+    )
+    message = create_agent().choose_message(state, CONTEXT)
+    assert isinstance(message, SendMessage)
+    assert "Player3" in message.content and "Player0" in message.content
+    assert "Villager" in message.content
+    assert "Seer" not in message.content
+
+
+def test_seer_discussion_asks_quiet_voter_to_explain_without_accusing_them():
+    state = _seer_state(
+        phase="messaging", subphase="day_vote",
+        observation="Your role: SEER\nYour investigations:",
+        vote_history=[{"day": 1, "votes": {"Player3": "Player4"}, "eliminated": None}],
+    )
+    agent = create_agent()
+    message = agent.choose_message(state, CONTEXT)
+    assert isinstance(message, SendMessage)
+    assert "Player3" in message.content and "explain" in message.content
+    assert "wolf" not in message.content.lower()
+    assert agent.suspicion_scores.get(3, 0) == 0
+
+
+def test_seer_discussion_points_out_accusation_vote_mismatch_from_actual_records():
+    agent = create_agent()
+    statement_state = _seer_state(
+        phase="messaging", subphase="day_vote", day=1,
+        observation="Your role: SEER\nYour investigations:",
+        messages=[{"seq": 131, "sender": 3, "content": "I accuse Player5."}],
+    )
+    agent._remember_public_state(statement_state)
+    vote_state = _seer_state(
+        phase="messaging", subphase="day_vote",
+        observation="Your role: SEER\nYour investigations:",
+        vote_history=[{"day": 1, "votes": {"Player3": "Player4"}, "eliminated": None}],
+    )
+    message = agent.choose_message(vote_state, CONTEXT)
+    assert isinstance(message, SendMessage)
+    assert "Player3" in message.content and "Player5" in message.content and "Player4" in message.content
+
+
+def test_seer_message_does_not_invent_claims_when_no_public_evidence_exists():
+    state = _seer_state(
+        phase="messaging", subphase="day_vote",
+        observation="Your role: SEER\nYour investigations: Player0 is villager",
+    )
+    assert create_agent().choose_message(state, CONTEXT) is TERMINATE_MESSAGING

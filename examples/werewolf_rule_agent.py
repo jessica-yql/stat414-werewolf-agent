@@ -22,6 +22,18 @@ from altruagent import (
 
 _PLAYER_IN_LABEL = re.compile(r"Player\s*(\d+)", re.IGNORECASE)
 _ROLE = re.compile(r"\brole\s*:\s*(werewolf|wolf|seer|villager)\b", re.IGNORECASE)
+_INVESTIGATION_SECTION = re.compile(
+    r"(?im)^\s*Your investigations\s*:\s*([^\r\n]*)$"
+)
+_INVESTIGATION_RESULT = re.compile(
+    r"\bPlayer\s*(\d+)\s+is\s+(villager|werewolf)\b",
+    re.IGNORECASE,
+)
+_OBSERVED_INVESTIGATION_ITEM = r"Player\s*\d+\s+is\s+(?:villager|werewolf)"
+_OBSERVED_INVESTIGATION_LIST = re.compile(
+    rf"\s*(?:{_OBSERVED_INVESTIGATION_ITEM}(?:\s*,\s*{_OBSERVED_INVESTIGATION_ITEM})*)?\s*",
+    re.IGNORECASE,
+)
 _ACCUSATION_PATTERNS = (
     re.compile(r"\b(?:suspect|accuse|blame|vote\s+for|eliminate)\s+Player\s*(\d+)\b", re.I),
     re.compile(r"\bPlayer\s*(\d+)\b.{0,45}\b(?:is|seems|looks)\s+(?:a\s+)?(?:wolf|suspicious|lying)\b", re.I),
@@ -144,15 +156,105 @@ def extract_vote_history(state: GameState) -> Any:
 
 
 def extract_seer_observation(state: GameState) -> str | None:
-    """Return this seat's observation for Seer-only inspection.
-
-    The repository confirms investigation results appear in the Seer's private
-    observation, but does not document their serialized format. Preserve the
-    observation verbatim instead of guessing a result schema.
-    """
+    """Return this seat's observation only when the seat is the Seer."""
     if extract_role(state) != "seer":
         return None
     return state.observation if isinstance(state.observation, str) else None
+
+
+def parse_seer_investigations(observation: Any) -> dict[int, str]:
+    """Parse the observed ``Your investigations: PlayerN is ROLE`` line only."""
+    if not isinstance(observation, str):
+        return {}
+    results: dict[int, str] = {}
+    for section in _INVESTIGATION_SECTION.finditer(observation):
+        content = section.group(1)
+        if not _OBSERVED_INVESTIGATION_LIST.fullmatch(content):
+            continue
+        for match in _INVESTIGATION_RESULT.finditer(content):
+            seat = int(match.group(1))
+            result = match.group(2).lower()
+            results[seat] = "villager" if result == "villager" else "werewolf"
+    return results
+
+
+def _player_name_positions(state: GameState) -> dict[str, int]:
+    players = _mapping(state.raw).get("players")
+    positions: dict[str, int] = {}
+    if isinstance(players, list):
+        for player in players:
+            if isinstance(player, dict):
+                name, seat = player.get("name"), player.get("position")
+                if isinstance(name, str) and isinstance(seat, int):
+                    positions[name] = seat
+                    embedded = _PLAYER_IN_LABEL.search(name)
+                    if embedded:
+                        positions.setdefault(f"Player{embedded.group(1)}", int(embedded.group(1)))
+    return positions
+
+
+def _seat_from_name(name: Any, positions: dict[str, int]) -> int | None:
+    if not isinstance(name, str):
+        return None
+    if name in positions:
+        return positions[name]
+    embedded = _PLAYER_IN_LABEL.search(name)
+    return int(embedded.group(1)) if embedded else None
+
+
+def _living_positions(state: GameState) -> set[int] | None:
+    alive = extract_player_status(state)["alive"]
+    if not isinstance(alive, list):
+        return None
+    positions = _player_name_positions(state)
+    result = {_seat_from_name(name, positions) for name in alive}
+    result.discard(None)
+    return result or None
+
+
+def extract_public_vote_records(state: GameState) -> list[dict[str, Any]]:
+    """Normalize the observed ``[{day, votes, eliminated}]`` vote-history form."""
+    history = extract_vote_history(state)
+    if not isinstance(history, list):
+        return []
+    positions = _player_name_positions(state)
+    records = []
+    for item in history:
+        if not isinstance(item, dict) or not isinstance(item.get("day"), int):
+            continue
+        raw_votes = item.get("votes")
+        if not isinstance(raw_votes, dict):
+            continue
+        votes = {}
+        for voter_name, target_name in raw_votes.items():
+            voter, target = _seat_from_name(voter_name, positions), _seat_from_name(target_name, positions)
+            if voter is not None and target is not None:
+                votes[voter] = target
+        records.append({
+            "day": item["day"],
+            "votes": votes,
+            "eliminated": _seat_from_name(item.get("eliminated"), positions),
+        })
+    return records
+
+
+def extract_public_roles(state: GameState) -> dict[int, str]:
+    """Read revealed roles from the observed death-record fields."""
+    deaths = extract_public_deaths(state)
+    positions = _player_name_positions(state)
+    roles = {}
+    for death in deaths or []:
+        if not isinstance(death, dict):
+            continue
+        seat = _seat_from_name(death.get("player"), positions)
+        role = death.get("role")
+        if seat is not None and isinstance(role, str):
+            normalized = role.strip().lower()
+            if normalized in {"wolf", "werewolf"}:
+                roles[seat] = "werewolf"
+            elif normalized in {"villager", "seer"}:
+                roles[seat] = normalized
+    return roles
 
 
 def diagnostic_snapshot(state: GameState) -> dict[str, Any]:
@@ -171,6 +273,9 @@ def diagnostic_snapshot(state: GameState) -> dict[str, Any]:
     seer_observation = extract_seer_observation(state)
     if seer_observation is not None:
         snapshot["seer_observation_verbatim"] = seer_observation
+        snapshot["seer_investigations"] = parse_seer_investigations(seer_observation)
+    snapshot["public_vote_records"] = extract_public_vote_records(state)
+    snapshot["public_roles"] = extract_public_roles(state)
     return snapshot
 
 
@@ -287,6 +392,10 @@ class WerewolfAgent:
 
     def __init__(self) -> None:
         self._investigated: set[int] = set()
+        self.seer_investigations: dict[int, str] = {}
+        self.public_roles: dict[int, str] = {}
+        self.votes_by_day: dict[int, dict[int, int]] = defaultdict(dict)
+        self._seer_revealed_results: set[int] = set()
         self._messaging_day: Any = object()
         self._messages_sent = 0
         self._seen_message_keys: set[tuple[Any, ...]] = set()
@@ -320,6 +429,7 @@ class WerewolfAgent:
             if key in self._seen_message_keys:
                 continue
             self._seen_message_keys.add(key)
+            message["day"] = day
             self.message_history.append(message)
             self._analyze_message(message, day)
 
@@ -328,6 +438,16 @@ class WerewolfAgent:
             # No vote-history entry schema is defined in the checked-in SDK or
             # game docs. Keep snapshots for diagnostics; do not infer votes.
             self.vote_history_snapshots.append(votes)
+
+        for record in extract_public_vote_records(state):
+            self.votes_by_day[record["day"]].update(record["votes"])
+
+        self.public_roles.update(extract_public_roles(state))
+        if extract_role(state) == "seer":
+            results = parse_seer_investigations(extract_seer_observation(state))
+            for seat, role in results.items():
+                self.seer_investigations.setdefault(seat, role)
+                self._investigated.add(seat)
 
         deaths = extract_public_deaths(state)
         if deaths is not None and (not self.public_death_snapshots or deaths != self.public_death_snapshots[-1]):
@@ -440,6 +560,117 @@ class WerewolfAgent:
             self._wolf_voted_days.add(day_key)
         return chosen
 
+    def _seer_scores(self) -> dict[int, float]:
+        scores = {seat: max(0.0, value) for seat, value in self.suspicion_scores.items()}
+        votes_by_voter: dict[int, list[tuple[int, int]]] = defaultdict(list)
+        for day, votes in sorted(self.votes_by_day.items()):
+            for voter, target in votes.items():
+                votes_by_voter[voter].append((day, target))
+                revealed = self.public_roles.get(target)
+                if revealed == "villager":
+                    scores[voter] = scores.get(voter, 0.0) + 0.35
+                elif revealed == "werewolf":
+                    # A wolf vote is modestly exculpatory, never a clearance.
+                    scores[voter] = max(0.0, scores.get(voter, 0.0) - 0.2)
+        for voter, entries in votes_by_voter.items():
+            previous_innocent_targets: set[int] = set()
+            for _, target in entries:
+                if self.public_roles.get(target) == "villager":
+                    if target in previous_innocent_targets:
+                        scores[voter] = scores.get(voter, 0.0) + 0.15
+                    previous_innocent_targets.add(target)
+
+        for speaker, history in self.player_history.items():
+            for entry in history["accused"]:
+                target_role = self.public_roles.get(entry["target"])
+                if target_role == "werewolf":
+                    scores[speaker] = max(0.0, scores.get(speaker, 0.0) - 0.2)
+                elif target_role == "villager":
+                    scores[speaker] = scores.get(speaker, 0.0) + 0.2
+            for entry in history["defended"]:
+                if self.public_roles.get(entry["target"]) == "werewolf":
+                    scores[speaker] = scores.get(speaker, 0.0) + 0.4
+        return {seat: min(MAX_MESSAGE_SCORE_PER_PLAYER, value) for seat, value in scores.items()}
+
+    def _seer_legal_targets(
+        self, state: GameState, actions: list[LegalAction], context: DecisionContext, *, exclude_confirmed: bool
+    ) -> list[LegalAction]:
+        alive_seats = _living_positions(state)
+        names = _player_name_positions(state)
+        dead_seats = {
+            _seat_from_name(record.get("player"), names)
+            for record in extract_public_deaths(state) or []
+            if isinstance(record, dict)
+        }
+        dead_seats.discard(None)
+        own_seat = context.seat_position
+        if not isinstance(own_seat, int):
+            own_seat = _mapping(state.raw).get("your_position")
+        result = []
+        for action in _ordered_targets(actions):
+            seat = _target_position(action)
+            if seat is None or seat == own_seat or seat in dead_seats:
+                continue
+            if alive_seats is not None and seat not in alive_seats:
+                continue
+            if seat in self._investigated or seat in self.seer_investigations:
+                continue
+            if exclude_confirmed and (seat in self.public_roles or seat in self.seer_investigations):
+                continue
+            result.append(action)
+        return result
+
+    def _choose_seer_investigation(
+        self, state: GameState, actions: list[LegalAction], context: DecisionContext
+    ) -> LegalAction:
+        targets = self._seer_legal_targets(state, actions, context, exclude_confirmed=True)
+        if not targets:
+            raise ValueError("Seer has no legal, living, uninvestigated target")
+        scores = self._seer_scores()
+        highest = max(scores.get(_target_position(action), 0.0) for action in targets)
+        if highest <= 0:
+            chosen = targets[0]
+        else:
+            chosen = _ordered_targets([
+                action for action in targets if scores.get(_target_position(action), 0.0) == highest
+            ])[0]
+        seat = _target_position(chosen)
+        if seat is not None:
+            self._investigated.add(seat)
+        return chosen
+
+    def _choose_seer_vote(self, state: GameState, actions: list[LegalAction]) -> LegalAction:
+        targets = _ordered_targets(actions)
+        confirmed_wolves = {
+            seat for seat, role in self.seer_investigations.items() if role == "werewolf"
+        }
+        confirmed_wolves.update(seat for seat, role in self.public_roles.items() if role == "werewolf")
+        for action in targets:
+            if _target_position(action) in confirmed_wolves:
+                return action
+
+        unknown = [
+            action for action in targets
+            if _target_position(action) not in self.seer_investigations
+            and _target_position(action) not in self.public_roles
+        ]
+        if unknown:
+            scores = self._seer_scores()
+            highest = max(scores.get(_target_position(action), 0.0) for action in unknown)
+            if highest > 0:
+                return _ordered_targets([
+                    action for action in unknown if scores.get(_target_position(action), 0.0) == highest
+                ])[0]
+            return unknown[0]
+
+        abstain = next(
+            (action for action in actions if isinstance(action.label, str) and "abstain" in action.label.lower()),
+            None,
+        )
+        if abstain is not None:
+            return abstain
+        raise ValueError("Seer has no legal target without a confirmed villager result")
+
     def choose_action(self, state: GameState, context: DecisionContext) -> LegalAction:
         _diagnose(state)
         self._remember_public_state(state)
@@ -456,19 +687,10 @@ class WerewolfAgent:
             return self._choose_wolf_vote(state, actions)
 
         if phase == "night_seer" and role == "seer":
-            # The SDK exposes results only as observation text, without a
-            # typed result schema. Track our own legal investigation choices
-            # rather than guessing at a text format.
-            targets = [
-                action
-                for action in _ordered_targets(actions)
-                if _target_position(action) not in self._investigated
-            ]
-            chosen = (targets or _ordered_targets(actions) or actions)[0]
-            position = _target_position(chosen)
-            if position is not None:
-                self._investigated.add(position)
-            return chosen
+            return self._choose_seer_investigation(state, actions, context)
+
+        if phase == "day_vote" and role == "seer":
+            return self._choose_seer_vote(state, actions)
 
         if phase == "day_vote" and role == "villager":
             targets = _ordered_targets(actions)
@@ -517,8 +739,15 @@ class WerewolfAgent:
                 )
                 if isinstance(own_name, str) and own_name not in alive:
                     return TERMINATE_MESSAGING
-        # Broadcast avoids inventing teammate identities or private claims.
         role = extract_role(state)
+        if role == "seer":
+            content = self._seer_public_message(state)
+            if content is None:
+                return TERMINATE_MESSAGING
+            self.sent_message_history.append({"day": day, "content": content})
+            self._messages_sent += 1
+            return SendMessage(content)
+        # Broadcast avoids inventing teammate identities or private claims.
         if role == "wolf":
             content = self._wolf_public_message(day)
             self.sent_message_history.append({"day": day, "content": content})
@@ -558,6 +787,79 @@ class WerewolfAgent:
         return next((variants[(offset + index) % len(variants)]
                      for index in range(len(variants))
                      if variants[(offset + index) % len(variants)] not in prior), variants[0])
+
+    def _seer_public_message(self, state: GameState) -> str | None:
+        # A private result is disclosed only when it identifies a Werewolf;
+        # this intentionally reveals the Seer role because the result matters.
+        for seat, role in sorted(self.seer_investigations.items()):
+            if role == "werewolf" and seat not in self._seer_revealed_results:
+                self._seer_revealed_results.add(seat)
+                return (
+                    f"I am the Seer: I investigated Player{seat} and found them to be a Werewolf. "
+                    f"Please vote for Player{seat}."
+                )
+
+        prior_messages = {entry["content"] for entry in self.sent_message_history}
+        living = _living_positions(state)
+        # Ask about objectively bad votes only when the target's Villager role
+        # was publicly revealed in the death records.
+        for day in sorted(self.votes_by_day):
+            for voter, target in sorted(self.votes_by_day[day].items()):
+                if self.public_roles.get(target) == "villager" and (living is None or voter in living):
+                    text = (
+                        f"Player{voter}, what led you to vote for Player{target} on Day {day}, "
+                        "who was later revealed as a Villager?"
+                    )
+                    if text not in prior_messages:
+                        return text
+
+        # Point out a factual same-day mismatch between stated accusation and vote.
+        for speaker, history in sorted(self.player_history.items()):
+            if living is not None and speaker not in living:
+                continue
+            for statement in history["accused"]:
+                day, accused = statement["day"], statement["target"]
+                voted = self.votes_by_day.get(day, {}).get(speaker)
+                if voted is not None and voted != accused:
+                    text = (
+                        f"Player{speaker}, on Day {day} you accused Player{accused} but voted for "
+                        f"Player{voted}. What changed your decision?"
+                    )
+                    if text not in prior_messages:
+                        return text
+
+        # A speaker changing named targets is a request for clarification only,
+        # never a claim that the change itself proves guilt.
+        for speaker, history in sorted(self.player_history.items()):
+            if living is not None and speaker not in living:
+                continue
+            accusations = history["accused"]
+            unique_targets = list(dict.fromkeys(entry["target"] for entry in accusations))
+            if len(unique_targets) > 1:
+                text = (
+                    f"Player{speaker}, your stated concerns shifted from Player{unique_targets[0]} "
+                    f"to Player{unique_targets[-1]}. What changed?"
+                )
+                if text not in prior_messages:
+                    return text
+
+        # Quiet players are asked for context without assigning suspicion.
+        for day in sorted(self.votes_by_day):
+            for voter, target in sorted(self.votes_by_day[day].items()):
+                if living is not None and voter not in living:
+                    continue
+                explained = any(
+                    message.get("sender") == voter
+                    and message.get("day") == day
+                    and isinstance(message.get("content"), str)
+                    and _REASON_CUES.search(message["content"])
+                    for message in self.message_history
+                )
+                if not explained:
+                    text = f"Player{voter}, can you explain what led you to vote for Player{target} on Day {day}?"
+                    if text not in prior_messages:
+                        return text
+        return None
 
 
 def create_agent() -> WerewolfAgent:

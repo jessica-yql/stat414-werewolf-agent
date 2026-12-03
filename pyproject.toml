@@ -17,6 +17,9 @@ dependencies = [
 dev = [
     "pytest>=8.0",
 ]
+groq = [
+    "groq>=1.0.0",
+]
 
 [build-system]
 requires = ["setuptools>=68"]

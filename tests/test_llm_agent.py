@@ -25,7 +25,13 @@ from altruagent.runner import DecisionError, _validate_decision, run_game
 from examples import llm_agent, smoke_agent
 from examples.llm import providers
 from examples.llm.base import Choice, InvalidChoice, UnsupportedStructuredAction, object_schema
-from examples.llm.providers import OpenAIProvider, ProviderError, provider_from_env
+from examples.llm.providers import (
+    OpenAIProvider,
+    ProviderBadRequestError,
+    ProviderError,
+    ProviderRateLimitError,
+    provider_from_env,
+)
 from examples.llm_agent import LLMAgent, create_agent
 
 POKEMON = DecisionContext(session_id="s", tournament_id=None, game_type="pokemon_vgc_doubles_draft",
@@ -217,6 +223,83 @@ def test_prompt_state_omits_transport_keys_and_is_capped(monkeypatch):
     text = provider.prompt()["state"]
     assert text.endswith("...(truncated)") and len(text) <= 200 + len("...(truncated)")
     assert '"legal_actions"' not in text
+
+
+def test_recent_transcript_uses_configurable_entry_and_character_limits(monkeypatch):
+    monkeypatch.setenv("LLM_TRANSCRIPT_LIMIT", "10")
+    monkeypatch.setenv("LLM_TRANSCRIPT_CHAR_LIMIT", "900")
+    provider = FakeProvider(_answer(action_id="a"))
+    messages = [(i, i % 7, f"discussion message {i}: " + "x" * 90) for i in range(15)]
+    state = _ww(*_ww_actions(("a", "Vote Player1")), messages=messages)
+
+    _agent(provider).choose_action(state, WEREWOLF)
+
+    recent = provider.prompt()["recent_messages"]
+    assert len(recent) <= 10
+    assert len(json.dumps(recent, ensure_ascii=False, separators=(",", ":"))) <= 900
+    assert recent[-1]["text"].startswith("discussion message 14:")
+    assert "discussion message 4:" not in json.dumps(recent)
+    assert '"new_messages"' not in provider.prompt()["state"]
+
+
+def test_transcript_environment_limits_fall_back_when_invalid(monkeypatch):
+    monkeypatch.setenv("LLM_TRANSCRIPT_LIMIT", "0")
+    monkeypatch.setenv("LLM_TRANSCRIPT_CHAR_LIMIT", "invalid")
+    agent = _agent(FakeProvider(_answer(action_id="a")))
+
+    assert agent._transcript_limit == llm_agent.TRANSCRIPT_LIMIT == 10
+    assert agent._transcript_char_limit == llm_agent.TRANSCRIPT_CHAR_LIMIT
+
+
+def test_oversized_werewolf_state_keeps_private_observation_and_full_vote_history(monkeypatch):
+    monkeypatch.setattr(llm_agent, "STATE_CHAR_LIMIT", 300)
+    provider = FakeProvider(_answer(action_id="a"))
+    state = _ww(*_ww_actions(("a", "Vote Player1")))
+    state.raw["observation"] = "Your role: seer. Your investigations: Player3 is werewolf"
+    state.raw["game_state"]["vote_history"] = [{"day": 1, "votes": {"Player0": "Player3"}}]
+    state.raw["irrelevant_debug_blob"] = "x" * 5000
+
+    _agent(provider).choose_action(state, WEREWOLF)
+
+    data = json.loads(provider.prompt()["state"])
+    assert data["observation"] == state.raw["observation"]
+    assert data["game_state"]["vote_history"] == state.raw["game_state"]["vote_history"]
+    assert "irrelevant_debug_blob" not in data
+
+
+def test_rate_limit_uses_fallback_without_immediate_retry():
+    log: list[str] = []
+    provider = FakeProvider(ProviderRateLimitError(
+        "Groq rate limit (HTTP 429) (retry-after=2, x-ratelimit-remaining-tokens=0)"
+    ))
+    state = _ww(*_ww_actions(("a", "Vote Player1"), ("b", "Vote Player3")))
+
+    decision = _agent(provider, log).choose_action(state, WEREWOLF)
+
+    assert decision.action.action_id == "a"
+    assert len(provider.calls) == 1
+    assert any("HTTP 429" in line and "retry-after=2" in line for line in log)
+
+
+def test_rate_limit_during_messaging_ends_discussion_without_retry():
+    provider = FakeProvider(ProviderRateLimitError("Groq rate limit (HTTP 429)"))
+
+    message = _agent(provider).choose_message(_ww(phase="messaging"), WEREWOLF)
+
+    assert message is TERMINATE_MESSAGING
+    assert len(provider.calls) == 1
+
+
+def test_bad_request_keeps_existing_single_retry_and_legal_fallback_path():
+    provider = FakeProvider(ProviderBadRequestError("Groq request failed (HTTP 400): invalid parameter"),
+                            _answer(action_id="b"))
+    state = _ww(*_ww_actions(("a", "Vote Player1"), ("b", "Vote Player3")))
+
+    decision = _agent(provider).choose_action(state, WEREWOLF)
+
+    assert decision.action.action_id == "b"
+    assert len(provider.calls) == 2
+    assert "invalid parameter" in provider.calls[1]["messages"][-1]["content"]
 
 
 def test_malformed_output_retries_with_the_error_fed_back():
@@ -710,6 +793,7 @@ def test_network_error_message_hides_key():
 
 
 def test_provider_from_env_configures_model_and_base_url(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
     monkeypatch.setenv("OPENAI_API_KEY", FAKE_KEY)
     monkeypatch.setenv("OPENAI_MODEL", "gpt-custom")
     monkeypatch.setenv("OPENAI_BASE_URL", "https://proxy.example.test/v1/")
@@ -721,6 +805,7 @@ def test_provider_from_env_configures_model_and_base_url(monkeypatch):
 
 
 def test_provider_from_env_defaults(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
     monkeypatch.setenv("OPENAI_API_KEY", FAKE_KEY)
     monkeypatch.delenv("OPENAI_MODEL", raising=False)
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
@@ -732,7 +817,8 @@ def test_provider_from_env_defaults(monkeypatch):
 
 
 def test_create_agent_without_key_fails_clearly(monkeypatch):
-    monkeypatch.setattr(llm_agent, "load_dotenv", lambda: None)
+    monkeypatch.setattr(llm_agent, "load_dotenv", lambda **kwargs: None)
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
 
     with pytest.raises(RuntimeError, match="OPENAI_API_KEY is not set"):
@@ -740,7 +826,8 @@ def test_create_agent_without_key_fails_clearly(monkeypatch):
 
 
 def test_create_agent_builds_an_llm_agent_with_the_pokemon_adapters(monkeypatch):
-    monkeypatch.setattr(llm_agent, "load_dotenv", lambda: None)
+    monkeypatch.setattr(llm_agent, "load_dotenv", lambda **kwargs: None)
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
     monkeypatch.setenv("OPENAI_API_KEY", FAKE_KEY)
 
     agent = create_agent()

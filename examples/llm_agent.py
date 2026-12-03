@@ -55,15 +55,21 @@ plays its fallback rather than let the clock run out. Werewolf and Red Alert
 are unchanged.
 
 Configuration (environment or the starter's gitignored ``.env``):
-``OPENAI_API_KEY`` (required), ``OPENAI_MODEL`` (default ``gpt-4o-mini``),
-``OPENAI_BASE_URL`` (optional). The key is never printed or logged.
+``LLM_PROVIDER`` (``openai`` by default, or ``groq``), with the corresponding
+provider configuration. OpenAI uses ``OPENAI_API_KEY`` (required),
+``OPENAI_MODEL`` (default ``gpt-4o-mini``), and optional ``OPENAI_BASE_URL``.
+Groq uses ``GROQ_API_KEY`` and ``GROQ_MODEL`` (both required), with optional
+``GROQ_MAX_COMPLETION_TOKENS`` and model-compatible ``GROQ_REASONING_EFFORT``.
+The project-root ``.env`` is loaded explicitly and keys are never logged.
 """
 
 from __future__ import annotations
 
 import inspect
 import json
+import os
 import time
+from pathlib import Path
 from typing import Any, Callable
 
 from dotenv import load_dotenv
@@ -78,7 +84,7 @@ from altruagent import (
 )
 from examples.llm import hok, pokemon, redalert
 from examples.llm.base import AdapterFactory, Choice, InvalidChoice, UnsupportedStructuredAction, object_schema
-from examples.llm.providers import LLMProvider, ProviderError, provider_from_env
+from examples.llm.providers import LLMProvider, ProviderError, ProviderRateLimitError, provider_from_env
 
 # Structured-action adapters, by template type. A future game that needs one
 # adds its module's adapters here; ordinary-action games need nothing.
@@ -102,7 +108,9 @@ STATE_CHAR_LIMIT = 16_000
 REASONING_CHAR_LIMIT = 280
 MESSAGE_WORD_LIMIT = 40
 MESSAGE_CHAR_LIMIT = 280
-TRANSCRIPT_LIMIT = 30
+TRANSCRIPT_LIMIT = 10
+TRANSCRIPT_CHAR_LIMIT = 3_000
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 # Pokémon's clocks: 55 s per battle decision and 90 s at Team Preview
 # (Showdown's VGC timer; the platform plays a move for you at about 50 s),
@@ -160,6 +168,8 @@ class LLMAgent:
         self._round: int | None = None
         self._round_requests = 0
         self._round_ended = False
+        self._transcript_limit = _positive_env_int("LLM_TRANSCRIPT_LIMIT", TRANSCRIPT_LIMIT)
+        self._transcript_char_limit = _positive_env_int("LLM_TRANSCRIPT_CHAR_LIMIT", TRANSCRIPT_CHAR_LIMIT)
         self.decision_calls = 0
         self.message_calls = 0
 
@@ -251,8 +261,8 @@ class LLMAgent:
                         "phase": state.phase,
                         "decision": choice.kind,
                         **choice.prompt,
-                        "recent_messages": self._transcript[-TRANSCRIPT_LIMIT:],
-                        "state": _state_json(state),
+                        "recent_messages": self._recent_transcript(),
+                        "state": _state_json(state, game_type=context.game_type),
                     },
                     ensure_ascii=False,
                     default=str,
@@ -274,6 +284,11 @@ class LLMAgent:
             try:
                 answer = self._provider.complete_structured(messages, choice.kind, choice.schema, **limit)
                 return choice.build(answer), answer
+            except ProviderRateLimitError as exc:
+                # A rate limit is not a bad answer. Re-sending the full prompt
+                # immediately can consume more quota and cannot fix a 429.
+                self._log(f"[llm] {choice.kind}: {exc}; using fallback without retry")
+                break
             except (ProviderError, InvalidChoice) as exc:
                 self._log(f"[llm] {choice.kind}: invalid model response (attempt {attempt}/{MAX_ATTEMPTS}): {exc}")
                 messages.append(
@@ -290,6 +305,24 @@ class LLMAgent:
                 {"from": f"Player{message.sender}", "to": [f"Player{r}" for r in message.recipients] or "everyone",
                  "text": message.content}
             )
+
+    def _recent_transcript(self) -> list[dict]:
+        """Return recent discussion with both entry-count and character caps."""
+        recent = [dict(message) for message in self._transcript[-self._transcript_limit:]]
+        while len(recent) > 1 and len(json.dumps(recent, ensure_ascii=False, separators=(",", ":"))) > self._transcript_char_limit:
+            recent.pop(0)
+        if recent:
+            encoded = json.dumps(recent, ensure_ascii=False, separators=(",", ":"))
+            if len(encoded) > self._transcript_char_limit:
+                # A single oversized newest message is clipped while retaining
+                # its beginning (usually the claim or question being made).
+                entry = recent[-1]
+                empty = dict(entry)
+                empty["text"] = ""
+                overhead = len(json.dumps([empty], ensure_ascii=False, separators=(",", ":")))
+                room = max(0, self._transcript_char_limit - overhead)
+                entry["text"] = str(entry.get("text") or "")[:room]
+        return recent
 
 
 def _time_budget(state: GameState, context: DecisionContext) -> float | None:
@@ -308,6 +341,15 @@ def _accepts_timeout(provider: Any) -> bool:
     except (AttributeError, TypeError, ValueError):
         return False
     return any(p.name == "timeout" or p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters)
+
+
+def _positive_env_int(name: str, default: int) -> int:
+    """Read a positive integer setting, falling back safely for bad values."""
+    try:
+        value = int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
 
 
 def _is_realtime(state: GameState) -> bool:
@@ -391,14 +433,36 @@ def _message_choice(state: GameState, *, requests_left: int) -> Choice:
     )
 
 
-def _state_json(state: GameState) -> str:
+def _state_json(state: GameState, *, game_type: str | None = None) -> str:
     data = {key: value for key, value in state.raw.items() if key not in _OMITTED_STATE_KEYS}
     text = json.dumps(data, ensure_ascii=False, separators=(",", ":"), default=str)
     if len(text) > STATE_CHAR_LIMIT:
+        if game_type == "werewolf" or data.get("game_type") == "werewolf":
+            # Keep Werewolf's role-private observation and complete public game
+            # record intact. Drop only ancillary raw fields if the complete
+            # state is unusually large; never slice JSON in the middle of
+            # vote history or an investigation result.
+            priority = (
+                "game_type", "phase", "your_position", "observation",
+                "players", "eliminated", "game_state",
+            )
+            compact = {key: data[key] for key in priority if key in data}
+            for key, value in data.items():
+                if key in compact:
+                    continue
+                candidate = {**compact, key: value}
+                candidate_text = json.dumps(candidate, ensure_ascii=False, separators=(",", ":"), default=str)
+                if len(candidate_text) <= STATE_CHAR_LIMIT:
+                    compact = candidate
+            text = json.dumps(compact, ensure_ascii=False, separators=(",", ":"), default=str)
+            # Real Werewolf histories are small. If critical fields alone
+            # exceed the limit, retain them whole rather than lose recent
+            # votes or private role results.
+            return text
         text = text[:STATE_CHAR_LIMIT] + "...(truncated)"
     return text
 
 
 def create_agent() -> LLMAgent:
-    load_dotenv()  # no-op if already loaded; never overrides real env vars
+    load_dotenv(dotenv_path=PROJECT_ROOT / ".env", override=False)
     return LLMAgent(provider_from_env())

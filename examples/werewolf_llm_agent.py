@@ -3,14 +3,13 @@
     python -m agent --check-tournament --agent examples.werewolf_llm_agent
     python -m agent --match --agent examples.werewolf_llm_agent
 
-It is the general LLM agent (examples/llm_agent.py), unchanged, plus one
-addition: the text of examples/werewolf_strategy.md is added to the model's
-instructions on every Werewolf decision. Edit that file to change how your
-agent plays. No code changes are needed.
+It uses the general LLM agent (examples/llm_agent.py), plus one addition: the
+text of examples/werewolf_strategy.md is added to the model's instructions on
+every Werewolf decision. Select Groq with ``LLM_PROVIDER=groq`` and configure
+``GROQ_API_KEY`` and ``GROQ_MODEL`` in the process environment or project .env.
 
-Like llm_agent.py it needs OPENAI_API_KEY (and optionally OPENAI_MODEL) in your
-environment or in the starter's gitignored .env. The key is never printed.
-Decisions in other games are passed through untouched.
+Decisions in other games are passed through untouched. The agent uses the
+existing schema validation, retry, and safe fallback behavior.
 """
 
 from __future__ import annotations
@@ -24,6 +23,7 @@ from examples.llm.providers import provider_from_env
 from examples.llm_agent import LLMAgent, _accepts_timeout
 
 STRATEGY_FILE = Path(__file__).with_name("werewolf_strategy.md")
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 class StrategyProvider:
@@ -57,6 +57,6 @@ def _is_werewolf(messages) -> bool:
 
 
 def create_agent() -> LLMAgent:
-    load_dotenv()  # no-op if already loaded; never overrides real env vars
+    load_dotenv(dotenv_path=PROJECT_ROOT / ".env", override=False)
     strategy = STRATEGY_FILE.read_text(encoding="utf-8")
     return LLMAgent(StrategyProvider(provider_from_env(), strategy))
